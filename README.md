@@ -337,52 +337,444 @@ CREATE TABLE review_queue (
 
 ---
 
-## 8. 标准化 REST API 契约（前端唯一依赖）
+## 8. 标准化 REST API 接口详细规范（前端对接手册）
 
-- `GET /api/v1/health`：返回服务健康度、当前激活模型版本（运维字段）与统一内存水位。
-- `POST /api/v1/jobs/scan`：触发 NAS 目录两阶段增量/全量扫描任务。
-- `GET /api/v1/jobs/{job_id}`：查询扫描/重索引进度、吞吐速度与灰区队列长度。
-- `GET /api/v1/photos?tags=旅游照片,合照&match=all&page=1`：按多标签筛选照片（自动过滤 `state='active'` 且 `is_missing=0`）。
-- `GET /api/v1/photos/{photo_id}`：返回照片元数据、文件路径列表、最终标签及可解释依据 `evidence`。
-- `PATCH /api/v1/photos/{photo_id}/tags`：人工添加标签（置 `active, is_user_override=1`）或剔除误标（置 `rejected, is_user_override=1`）。
-- `POST /api/v1/admin/refuse`：不重跑图片推理，仅基于新 `taxonomy.yaml` 秒级重算全库 `Fusion Engine`。
-- `POST /api/v1/admin/reindex`：对新 `model_id` 执行后台影子重索引，完成后支持一键切换生效模型。
-- `GET /api/v1/search?q=...`：语义自然语言搜图（按需唤醒 Text Tower 编码查询词并检索向量库）。
+后端服务默认监听 `http://0.0.0.0:8080`，启动后可直接访问内置交互式接口文档：
+- **Swagger UI**：`http://<设备IP>:8080/docs`
+- **ReDoc**：`http://<设备IP>:8080/redoc`
+- **OpenAPI JSON**：`http://<设备IP>:8080/openapi.json`
+
+前端与后端完全通过以下业务 DTO 通信，**所有照片列表/详情返回结构均不绑定任何底层具体模型字段**，未来更换底层模型时前端无需改动一行代码。
+
+### 8.1 接口总览
+
+| 模块 | 方法 | 路径 | 用途说明 |
+| :--- | :--- | :--- | :--- |
+| 系统与分类 | `GET` | `/api/v1/health` | 服务状态、分类统计计数、统一内存水位、当前运行时模型状态 |
+| 系统与分类 | `GET` | `/api/v1/categories` | 获取全部可用业务分类列表及各分类当前有效照片数量 |
+| 照片浏览 | `GET` | `/api/v1/photos` | 分页查询照片，支持单标签/多标签交集 (`all`) 或并集 (`any`) 筛选 |
+| 照片浏览 | `GET` | `/api/v1/photos/{photo_id}` | 获取单张照片完整详情（EXIF/GPS/行程 ID、NAS 路径、标签判据 `evidence`、人工剔除记录） |
+| 照片浏览 | `GET` | `/api/v1/photos/{photo_id}/thumbnail` | 获取 `384px` WebP 缩略图二进制流 (`image/webp`) |
+| 人工纠偏 | `PATCH` | `/api/v1/photos/{photo_id}/tags` | 人工添加正向锁定标签 (`active`) 或永久剔除误判标签 (`rejected`) |
+| 语义搜图 | `GET` | `/api/v1/search` | 自然语言描述搜图（按余弦相似度排序返回） |
+| 扫描与任务 | `POST` | `/api/v1/jobs/scan` | 提交 NAS 目录两阶段增量/全量扫描分类任务（支持异步后台执行） |
+| 扫描与任务 | `GET` | `/api/v1/jobs/{job_id}` | 查询异步扫描或影子重索引任务实时进度与汇总结果 |
+| 运维与模型 | `POST` | `/api/v1/admin/refuse` | 修改 `taxonomy.yaml` 规则/阈值后，**零 GPU 消耗**秒级重算全库标签 |
+| 运维与模型 | `POST` | `/api/v1/admin/reindex` | 为新模型执行后台影子重索引，完成后可自动切换为当前生效模型 |
 
 ---
 
-## 9. 本机实测性能基线与快速启动指南
+### 8.2 各接口请求参数与响应示例
 
-### 9.1 Jetson Orin 16GB (TensorRT 10.3 FP16) 实测数据
+#### 1) 健康检查与运行概览 — `GET /api/v1/health`
+
+```bash
+curl http://127.0.0.1:8080/api/v1/health
+```
+
+**响应示例 (`200 OK`)**：
+```json
+{
+  "status": "ok",
+  "schema_version": "1.2.0",
+  "unified_memory": {
+    "MemTotal": 15.29,
+    "MemAvailable": 6.87
+  },
+  "tag_counts": {
+    "人物": 4,
+    "旅游照片": 3,
+    "植物": 3,
+    "合照": 2,
+    "天空": 1,
+    "宠物": 1,
+    "文档": 1,
+    "是否手机截图": 1,
+    "风景": 1
+  },
+  "models_runtime": {
+    "active_models": {
+      "embedding": "siglip2_base_fp16",
+      "face": "scrfd_10g_fp16",
+      "text_det": "ppocr_v4_det_fp16",
+      "verifier": "ollama_vlm_verifier"
+    },
+    "loaded_embedding_models": { "siglip2_base_fp16": "tensorrt_fp16" },
+    "loaded_face_models": { "scrfd_10g_fp16": "tensorrt_fp16" },
+    "loaded_text_models": { "ppocr_v4_det_fp16": "tensorrt_fp16" }
+  }
+}
+```
+
+#### 2) 获取分类枚举与统计计数 — `GET /api/v1/categories`
+
+供前端侧边栏/顶栏动态渲染分类导航与角标数字（未来在 `taxonomy.yaml` 新增第 10 个分类后前端自动展示）：
+
+```bash
+curl http://127.0.0.1:8080/api/v1/categories
+```
+
+**响应示例 (`200 OK`)**：
+```json
+{
+  "categories": [
+    "是否手机截图", "文档", "人物", "合照", "风景", "宠物", "植物", "天空", "旅游照片"
+  ],
+  "counts": {
+    "人物": 4,
+    "旅游照片": 3,
+    "植物": 3
+  }
+}
+```
+
+#### 3) 分页查询与多标签筛选照片 — `GET /api/v1/photos`
+
+| Query 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `tags` | `string` | `null` | 逗号分隔的类别名称，如 `旅游照片,合照`；不传则返回全库有效照片 |
+| `match` | `string` | `"all"` | `all` = 同时命中所有指定标签（交集）；`any` = 命中任一标签（并集） |
+| `page` | `int` | `1` | 页码（从 `1` 开始） |
+| `page_size` | `int` | `50` | 每页条数（`1 ~ 200`） |
+
+```bash
+# 查询同时属于“旅游照片”且属于“合照”的照片
+curl -G "http://127.0.0.1:8080/api/v1/photos" \
+  --data-urlencode "tags=旅游照片,合照" \
+  --data-urlencode "match=all" \
+  --data-urlencode "page=1" \
+  --data-urlencode "page_size=20"
+```
+
+**响应示例 (`200 OK`)**：
+```json
+{
+  "total": 1,
+  "page": 1,
+  "page_size": 20,
+  "items": [
+    {
+      "photo_id": "9f82c1d0...",
+      "width": 1200,
+      "height": 800,
+      "taken_at": "2026-05-02T11:00:00",
+      "gps_lat": null,
+      "gps_lon": null,
+      "trip_id": "trip_77fc3f0638",
+      "file_paths": [
+        "/mnt/nas/photos/2026_Sanya/09_sanya_trip_day2_nogps_group.jpg"
+      ],
+      "tags": [
+        { "tag": "旅游照片", "confidence": 0.95, "source": "trip_cluster", "is_user_override": 0 },
+        { "tag": "合照", "confidence": 0.78, "source": "fusion", "is_user_override": 0 },
+        { "tag": "人物", "confidence": 0.7628, "source": "siglip_gate2", "is_user_override": 0 }
+      ],
+      "thumbnail_url": "/api/v1/photos/9f82c1d0.../thumbnail"
+    }
+  ]
+}
+```
+
+#### 4) 获取照片详情与 AI 判据 (`evidence`) — `GET /api/v1/photos/{photo_id}`
+
+```bash
+curl http://127.0.0.1:8080/api/v1/photos/9f82c1d0...
+```
+
+**响应示例 (`200 OK`)**：
+```json
+{
+  "photo_id": "9f82c1d0...",
+  "width": 1200,
+  "height": 800,
+  "mime_type": "image/jpeg",
+  "taken_at": "2026-05-02T11:00:00",
+  "gps_lat": null,
+  "gps_lon": null,
+  "has_camera_exif": true,
+  "trip_id": "trip_77fc3f0638",
+  "status": "indexed",
+  "files": [
+    {
+      "file_path": "/mnt/nas/photos/2026_Sanya/09_sanya_trip_day2_nogps_group.jpg",
+      "folder_hint": "2026_Sanya",
+      "filename": "09_sanya_trip_day2_nogps_group.jpg",
+      "is_missing": 0
+    }
+  ],
+  "tags": [
+    {
+      "tag": "合照",
+      "state": "active",
+      "confidence": 0.78,
+      "source": "fusion",
+      "schema_version": "1.2.0",
+      "is_user_override": 0,
+      "updated_at": "2026-12-22T10:19:05+00:00",
+      "evidence": {
+        "foreground_group_people": 2,
+        "total_verified_faces": 2,
+        "second_to_first_area_ratio": 0.812
+      }
+    }
+  ],
+  "rejected_overrides": [],
+  "thumbnail_url": "/api/v1/photos/9f82c1d0.../thumbnail"
+}
+```
+
+#### 5) 获取缩略图流 — `GET /api/v1/photos/{photo_id}/thumbnail`
+
+前端 `<img src="/api/v1/photos/{photo_id}/thumbnail" />` 直接引用，返回 `Content-Type: image/webp`（长边 `384px`，读取本地 NVMe 缓存，不唤醒 NAS 机械硬盘）。若不存在返回 `404`。
+
+#### 6) 人工纠偏打标与误标永久剔除 — `PATCH /api/v1/photos/{photo_id}/tags`
+
+- `state = "active"`：人工补充/锁定该标签，`is_user_override` 置为 `1`。
+- `state = "rejected"`：人工剔除模型误判标签，`is_user_override` 置为 `1`。**后续无论调用 `refuse` 重算规则还是 `reindex` 更换底层模型，被剔除的误标都不会再“死灰复燃”。**
+
+```bash
+curl -X PATCH "http://127.0.0.1:8080/api/v1/photos/9f82c1d0.../tags" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "updates": [
+      { "tag": "旅游照片", "state": "active", "note": "人工确认三亚行程" },
+      { "tag": "植物", "state": "rejected", "note": "背景树叶非主体，永久排除" }
+    ]
+  }'
+```
+
+**响应示例 (`200 OK`)**：返回更新后的 `active_tags` 与 `rejected_overrides` 列表。
+
+#### 7) 自然语言语义搜图 — `GET /api/v1/search`
+
+| Query 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `q` | `string` | 必填 | 自然语言搜索词（支持英文或中文描述，如 `"sunset over mountain lake"` / `"a tabby cat"`） |
+| `top_k` | `int` | `20` | 返回最相似的前 K 张照片（`1 ~ 100`） |
+
+```bash
+curl -G "http://127.0.0.1:8080/api/v1/search" \
+  --data-urlencode "q=a tabby cat" \
+  --data-urlencode "top_k=10"
+```
+
+**响应示例 (`200 OK`)**：
+```json
+{
+  "query": "a tabby cat",
+  "count": 1,
+  "results": [
+    {
+      "photo_id": "4b91e0...",
+      "similarity": 0.12,
+      "file_paths": ["/mnt/nas/photos/04_pet_tabby_cat.jpg"],
+      "tags": ["宠物"],
+      "thumbnail_url": "/api/v1/photos/4b91e0.../thumbnail"
+    }
+  ]
+}
+```
+
+#### 8) 提交 NAS 目录扫描任务与查询进度 — `POST /api/v1/jobs/scan` & `GET /api/v1/jobs/{job_id}`
+
+```bash
+# 提交后台异步扫描任务（生产推荐 run_async: true）
+curl -X POST "http://127.0.0.1:8080/api/v1/jobs/scan" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_path": "/mnt/nas/photos",
+    "run_async": true
+  }'
+# 返回: {"job_id": "scan_a1b2c3d4e5", "status": "running"}
+
+# 前端轮询任务进度
+curl "http://127.0.0.1:8080/api/v1/jobs/scan_a1b2c3d4e5"
+```
+
+**任务状态响应示例 (`200 OK`)**：
+```json
+{
+  "job_id": "scan_a1b2c3d4e5",
+  "job_type": "scan",
+  "target_path": "/mnt/nas/photos",
+  "model_id": null,
+  "status": "completed",
+  "total_items": 120,
+  "processed_items": 120,
+  "detail": {
+    "elapsed_sec": 38.4,
+    "pass1_scan": {
+      "discovered": 1500,
+      "unchanged_skipped": 1350,
+      "dedup_reused_0_gpu": 30,
+      "newly_queued": 120,
+      "decode_errors": 0,
+      "missing_reconcile": { "status": "ok", "marked_missing": 0 }
+    },
+    "pass1_trips": { "homes_detected": 2, "trips_detected": 4, "trip_photos_assigned": 310 },
+    "pass2_gpu_processed": 120
+  }
+}
+```
+
+#### 9) 规则秒级重算与模型无感升级 — `POST /api/v1/admin/refuse` & `POST /api/v1/admin/reindex`
+
+```bash
+# 1. 修改 configs/taxonomy.yaml 后，零图片读取、零视觉 GPU 推理，秒级重算全库融合标签：
+curl -X POST "http://127.0.0.1:8080/api/v1/admin/refuse"
+
+# 2. 后台将视觉特征模型影子重索引为更大规格的 siglip2_so400m_fp16，完成后自动切换生效：
+curl -X POST "http://127.0.0.1:8080/api/v1/admin/reindex" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "target_embedding_model_id": "siglip2_so400m_fp16",
+    "activate_on_complete": true,
+    "run_async": true
+  }'
+```
+
+---
+
+## 9. 部署与日常运维操作手册
+
+### 9.1 第一步：挂载 NAS 照片目录（强烈建议只读 `:ro`）
+
+在 Jetson 本机将群晖 / 威联通 / TrueNAS 的照片共享挂载为**只读模式**，从根源上保证原图零修改：
+
+```bash
+sudo mkdir -p /mnt/nas/photos
+
+# 方式 A：NFS 只读挂载（推荐，海量小文件遍历性能更好）
+sudo mount -t nfs -o ro,nolock,nfsvers=4 192.168.1.100:/volume1/photo /mnt/nas/photos
+
+# 方式 B：SMB / CIFS 只读挂载
+sudo mount -t cifs //192.168.1.100/photo /mnt/nas/photos \
+  -o ro,username=你的NAS账号,password=你的密码,iocharset=utf8,vers=3.0
+```
+
+> [!NOTE]
+> - 扫描器已默认自动跳过 `@eaDir`、`.@__thumb`、`#recycle`、`.Trash*`、`.DS_Store` 等 NAS 系统缩略图与回收站目录。
+> - **挂载掉线熔断**：若 NAS 重启或网络断开导致目录文件数骤降 `> 50%`（由 `models.yaml` 中 `nas_drop_abort_ratio: 0.50` 控制），系统会自动拒绝标记缺失文件，绝不会误清空已分类数据。
+
+---
+
+### 9.2 第二步：启动后端服务
+
+#### 方式一：本地隔离虚拟环境直接运行（开发与本机常驻推荐）
+
+所有命令在工程根目录 `/home/nvidia/Desktop/photo analysis` 下执行：
+
+```bash
+# 1. 运行硬件、CUDA 12.6、TensorRT 10.3 FP16 与 HEIC/RAW 解码自检
+.venv/bin/python scripts/check_env.py
+
+# 2. （首次运行已完成）预编译全部 TensorRT 10.3 FP16 引擎并预缓存提示词向量
+.venv/bin/python scripts/export_trt.py
+
+# 3. 启动 FastAPI 服务（默认监听 8080 端口；注意保持单 worker 共享单 CUDA Context 省内存）
+.venv/bin/python -m uvicorn src.api.main:app --host 0.0.0.0 --port 8080 --workers 1
+```
+
+#### 方式二：Docker Compose 容器化运行
+
+```bash
+cd docker
+NAS_PHOTOS_DIR=/mnt/nas/photos docker compose up -d --build
+```
+
+---
+
+### 9.3 CLI 命令行工具完整用法 (`scripts/classify_cli.py`)
+
+无需启动 Web 前端或手写 `curl`，即可在终端完成全部日常操作：
+
+```bash
+# 1. 扫描并分类指定目录（支持断点续跑；未变动文件毫秒跳过；跨目录移动/改名文件按 blake3 哈希自动去重 0 次 GPU 重算）
+.venv/bin/python scripts/classify_cli.py scan "/mnt/nas/photos"
+
+# 2. 按多标签筛选结果（--match all 表示交集，--match any 表示并集）
+.venv/bin/python scripts/classify_cli.py list --tags "旅游照片,合照" --match all
+.venv/bin/python scripts/classify_cli.py list --tags "宠物,植物" --match any
+
+# 3. 自然语言语义搜图
+.venv/bin/python scripts/classify_cli.py search "blue sky over mountain lake"
+
+# 4. 修改 configs/taxonomy.yaml 后秒级重新融合全库标签（0 GPU 视觉推理）
+.venv/bin/python scripts/classify_cli.py refuse
+
+# 5. 在线切换升级新视觉模型并重索引
+.venv/bin/python scripts/classify_cli.py reindex siglip2_so400m_fp16 --activate
+```
+
+---
+
+### 9.4 常见调优与扩展操作说明
+
+#### 操作 1：调整某个类别的松紧度或防误判词（0.1 秒生效）
+1. 打开 [configs/taxonomy.yaml](file:///home/nvidia/Desktop/photo%20analysis/configs/taxonomy.yaml)：
+   - 若某类**漏标偏多**（Recall 偏低）：适当调低该类的 `min_sigmoid_prob` 或 `min_logit_margin`，或往 `positive_prompts` 补充一条贴切的描述句。
+   - 若某类**误标偏多**（Precision 偏低）：调高 `min_logit_margin`，或把被误判的物体写进该类的 `negative_prompts`（若是误判为人脸，写进 `face_gates.gate2_contrastive.groups` 对应负向组）。
+   - 若**希望手机截图也保留风景/人物标签**：修改 `suppression_rules.when_screenshot.suppress_tags` 列表即可。
+2. 执行 `.venv/bin/python scripts/classify_cli.py refuse`（或调用 `POST /api/v1/admin/refuse`），系统仅重新计算文本 Prompt 向量并与已存图像向量做矩阵乘，**几万张照片秒级重算完毕，无需重跑图片 GPU 推理**。
+
+#### 操作 2：手动指定“常驻地”以提升旅游照片精度
+系统默认会自动把跨 `≥ 2 个不同月份` 或 `≥ 5 个不同日期` 出现过的城市网格全部识别为常驻地（如现居住地 + 老家）。若照片大都缺失早期数据，可在 [configs/taxonomy.yaml](file:///home/nvidia/Desktop/photo%20analysis/configs/taxonomy.yaml) 中显式补充常驻坐标：
+```yaml
+travel_rules:
+  manual_home_locations:
+    - { name: "居住地", lat: 31.2304, lon: 121.4737, radius_km: 50.0 }
+    - { name: "老家",   lat: 32.0603, lon: 118.7969, radius_km: 45.0 }
+```
+保存后执行一次 `refuse` 即可立即重新切分全库行程。
+
+#### 操作 3：无痛升级为更大参数量主干模型 (`SigLIP 2 SO400M-384`)
+当前默认启用极速低内存版 `siglip2_base_fp16`（吞吐 `61.7 张/秒`）。若希望切换至更高分辨率、更大参数量的 `siglip2_so400m_fp16`：
+```bash
+# 1. 下载 SO400M ONNX 权重与校准参数
+.venv/bin/python scripts/download_models.py --models siglip2_so400m_fp16
+
+# 2. 基于本地 NVMe 1280px 缓存图执行影子重索引（免读 NAS 机械盘，且自动复用已有的人脸与 OCR 检测框！）
+.venv/bin/python scripts/classify_cli.py reindex siglip2_so400m_fp16 --activate
+
+# 3. 如需永久默认生效，将 configs/models.yaml 中 active_models.embedding 改为 "siglip2_so400m_fp16"
+# （由于向量按 model_id 分表隔离存储，随时改回 "siglip2_base_fp16" + refuse 即可秒级无损回滚）
+```
+
+#### 操作 4：按需开启门禁 3（本地 Ollama VLM 灰区自动复核）
+本机已安装 `ollama`。若希望对门禁 2 落在灰区（`ambiguous`，约占 1%~3%）的极难边界样本启用多模态大模型兜底裁决：
+1. 先拉取轻量视觉模型：`ollama pull qwen2.5vl:3b`
+2. 在 [configs/models.yaml](file:///home/nvidia/Desktop/photo%20analysis/configs/models.yaml) 中将 `providers.ollama_vlm_verifier.enabled` 设为 `true`。
+3. 配置中已预设 `keep_alive: "0s"`，每次复核完队列中的少量灰区样本后会**立即自动从统一内存中卸载 VLM**，平时常驻内存为 0。
+
+#### 操作 5：利用人工纠偏数据 2 秒训练个人专属线性校准头
+当你通过 `PATCH /api/v1/photos/{id}/tags` 积累了一批人工添加（`active`）或人工剔除（`rejected`）标签后（每个需校准类别正负样本各 ≥ 4 张），可直接运行：
+```bash
+.venv/bin/python scripts/train_probe.py
+.venv/bin/python scripts/classify_cli.py refuse
+```
+系统会在冻结的图像向量上训练轻量 `LogisticRegression` 校准头（耗时 `< 2 秒`），让分类边界进一步贴合你的个人相册分布。
+
+#### 操作 6：性能压测、难例回归评测与单元测试
+```bash
+# 运行 Jetson Orin 吞吐量与统一内存水位基准测试
+.venv/bin/python scripts/benchmark.py
+
+# 运行 11 类高危难例（花/猕猴/猫/单人+路人/合照/旅游无GPS继承/带人脸截图/纸质发票）端到端验收
+.venv/bin/python scripts/eval_hard_cases.py
+
+# 运行全套自动化单元与热切换测试
+.venv/bin/python -m pytest -v
+```
+
+---
+
+## 10. 本机（Jetson Orin 16GB）实测性能与精度基线
 
 - **模型同驻后端**：`siglip2_base_fp16` (`tensorrt_fp16`) + `scrfd_10g_fp16` (`tensorrt_fp16`) + `ppocr_v4_det_fp16` (`tensorrt_fp16`) 共享**单 CUDA Context**
 - **视觉编码吞吐量**：**`61.7 张/秒`** (`16.21 ms/张`)
 - **人脸检测 + 门禁 1 延迟**：**`23.14 ms/张`**
 - **轻量文本布局检测延迟**：**`36.79 ms/张`**
+- **零 GPU 规则重算速度 (`refuse`)**：12 张全信号重融合耗时 **`0.108 秒`**（万张级在秒级完成）
 - **进程峰值主机内存 (RSS)**：**`0.82 GiB`**（启动预编译 Prompt 后自动卸载 565MB Text Tower）
 - **运行期剩余可用统一内存**：**`6.87 GiB / 15.29 GiB`**
-- **11 类真实难例回归测试（花/猕猴/宠物猫/单人+路人/合照/异地旅游+无GPS继承/带人脸截图抑制/桌面纸质发票）**：**`11 / 11 (100.0%)` 全通过**
-
-### 9.2 常用命令
-
-```bash
-# 1. 环境与 TensorRT 10.3 GPU 自检
-.venv/bin/python scripts/check_env.py
-
-# 2. 命令行直接扫描并分类 NAS 照片目录
-.venv/bin/python scripts/classify_cli.py scan "/path/to/your/nas/photos"
-
-# 3. 命令行按多标签查询或自然语言搜图
-.venv/bin/python scripts/classify_cli.py list --tags "旅游照片,合照" --match all
-.venv/bin/python scripts/classify_cli.py search "a tabby cat"
-
-# 4. 修改 configs/taxonomy.yaml 阈值或提示词后，零 GPU 秒级重算全库标签
-.venv/bin/python scripts/classify_cli.py refuse
-
-# 5. 启动解耦 REST API 服务（供任意前端对接）
-.venv/bin/python -m uvicorn src.api.main:app --host 0.0.0.0 --port 8080
-
-# 6. 无痛升级切换更大主干模型（如切换到 siglip2_so400m_fp16）
-.venv/bin/python scripts/download_models.py --models siglip2_so400m_fp16
-.venv/bin/python scripts/classify_cli.py reindex siglip2_so400m_fp16 --activate
-```
+- **11 类真实难例防误判回归测试**：**`11 / 11 (100.0%)` 全通过**
