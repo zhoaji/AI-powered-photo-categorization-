@@ -1,0 +1,10 @@
+[project]
+name = "nas-photo-classifier"
+version = "1.0.0"
+description = "Decoupled high-precision local NAS photo classification service for NVIDIA Jetson Orin"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"

@@ -1,0 +1,94 @@
+# 模型注册表与运行时配置 (前后端与底层模型彻底解耦)
+# 更换底层模型只需修改 active_models 中的 ID，然后调用 /api/v1/admin/reindex 即可
+
+runtime:
+  data_dir: "data"
+  models_dir: "data/models"
+  work_cache_dir: "data/cache_work"
+  thumbs_dir: "data/thumbs"
+  db_path: "data/db/photos.db"
+  lancedb_dir: "data/db/lancedb"
+  keep_work_cache: true          # 保留 1280px 保真工作图，未来更换新模型重索引无需重读 NAS 机械盘
+  work_max_edge: 1280
+  long_image_ratio_thresh: 2.2   # 高宽比超过 2.2 视为超长图（长截图/长文档）
+  long_image_min_short_edge: 720 # 超长图保护短边像素，防止文字与状态栏压糊
+  thumb_max_edge: 384
+  webp_quality: 82
+  nas_drop_abort_ratio: 0.50     # 若增量扫描发现文件数骤降 >50%，触发掉线熔断保护
+
+active_models:
+  embedding: "siglip2_base_fp16"       # 默认启用轻量高速 FP16 主干；可一键切为 "siglip2_so400m_fp16"
+  face: "scrfd_10g_fp16"
+  text_det: "ppocr_v4_det_fp16"
+  verifier: "ollama_vlm_verifier"
+
+providers:
+  siglip2_base_fp16:
+    type: "siglip2"
+    transport: "local"
+    hf_model_id: "google/siglip2-base-patch16-224"
+    onnx_repo_id: "onnx-community/siglip2-base-patch16-224-ONNX"
+    vision_onnx_file: "onnx/vision_model_fp16.onnx"
+    vision_onnx_fallback: "onnx/vision_model.onnx"
+    text_onnx_file: "onnx/text_model_fp16.onnx"
+    text_onnx_fallback: "onnx/text_model.onnx"
+    input_size: 224
+    embedding_dim: 768
+    prefer_tensorrt: true
+    fp16: true
+    batch_size: 16
+    max_seq_len: 64
+    # SigLIP 2 默认初始温度/偏置（若 ONNX 已内含或 config.json 含 logit_scale/logit_bias 自动读取）
+    unload_text_tower_after_cache: true
+
+  siglip2_so400m_fp16:
+    type: "siglip2"
+    transport: "local"
+    hf_model_id: "google/siglip2-so400m-patch14-384"
+    onnx_repo_id: "onnx-community/siglip2-so400m-patch14-384-ONNX"
+    vision_onnx_file: "onnx/vision_model_fp16.onnx"
+    vision_onnx_fallback: "onnx/vision_model.onnx"
+    text_onnx_file: "onnx/text_model_fp16.onnx"
+    text_onnx_fallback: "onnx/text_model.onnx"
+    input_size: 384
+    embedding_dim: 1152
+    prefer_tensorrt: true
+    fp16: true
+    batch_size: 8
+    max_seq_len: 64
+    unload_text_tower_after_cache: true
+
+  scrfd_10g_fp16:
+    type: "scrfd"
+    transport: "local"
+    model_url: "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx"
+    local_subdir: "scrfd_10g"
+    onnx_filename: "det_10g.onnx"
+    input_size: 640
+    prefer_tensorrt: true
+    fp16: true
+    primary_score_thresh: 0.70
+    secondary_score_thresh: 0.58
+    nms_thresh: 0.40
+
+  ppocr_v4_det_fp16:
+    type: "ppocr_det"
+    transport: "local"
+    model_url: "https://huggingface.co/SWHL/RapidOCR/resolve/main/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx"
+    local_subdir: "ppocr_v4_det"
+    onnx_filename: "ch_PP-OCRv4_det_infer.onnx"
+    input_size: 640
+    prefer_tensorrt: true
+    fp16: true
+    bin_thresh: 0.30
+    box_thresh: 0.55
+    min_box_side: 5
+
+  ollama_vlm_verifier:
+    type: "ollama_vlm"
+    transport: "http"
+    endpoint: "http://127.0.0.1:11434"
+    model_name: "qwen2.5vl:3b"
+    enabled: false               # 按需开启门禁 3 VLM 灰区复核；开启后 keep_alive=0s 用完即卸载
+    keep_alive: "0s"
+    timeout_sec: 45

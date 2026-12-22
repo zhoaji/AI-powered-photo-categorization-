@@ -1,0 +1,242 @@
+# 9 大业务类别语义体系、三道防误判门禁与跨类抑制规则配置
+# 修改本文件后无需重新跑图片 GPU 推理，调用 POST /api/v1/admin/refuse 即可秒级重算全库标签
+
+schema_version: "1.1.0"
+
+# ==============================================================================
+# 1. NAS 扫描忽略规则
+# ==============================================================================
+scanner:
+  supported_image_exts:
+    - ".jpg"
+    - ".jpeg"
+    - ".png"
+    - ".webp"
+    - ".heic"
+    - ".heif"
+    - ".bmp"
+    - ".tif"
+    - ".tiff"
+    - ".dng"
+    - ".cr2"
+    - ".cr3"
+    - ".nef"
+    - ".arw"
+  ignored_dir_names:
+    - "@eaDir"
+    - ".@__thumb"
+    - "#recycle"
+    - ".Trash"
+    - ".Trash-1000"
+    - ".SynologyWorkingDirectory"
+    - ".thumbnails"
+    - "__MACOSX"
+    - "$RECYCLE.BIN"
+  ignored_file_prefixes:
+    - "._"
+    - ".DS_Store"
+    - "Thumbs.db"
+
+# ==============================================================================
+# 2. 三道防误判门禁 (专治 花->人脸、猴子->人、雕像/玩偶/屏幕头像->生活人物)
+# ==============================================================================
+face_gates:
+  gate1_geometry:
+    min_short_edge_px_at_1280: 24   # 基于 1280px 工作图的最小人脸框短边，过滤极远蚂蚁路人
+    min_aspect_ratio: 0.52          # width / height 下限
+    max_aspect_ratio: 1.48          # width / height 上限
+    min_eye_dist_ratio: 0.16        # 两眼间距 / 框宽 下限
+    max_eye_dist_ratio: 0.75        # 两眼间距 / 框宽 上限
+    max_eye_tilt_ratio: 0.48        # 限制极端畸变假关键点（如对称花瓣）
+    crop_expand_ratio: 1.85         # 外扩 1.85 倍裁剪以纳入头发/耳朵/肩膀/花瓣/屏幕边框
+
+  gate2_contrastive:
+    temperature: 1.0                # 基于 SigLIP 校准后 Logit 的组间 Softmax 温度
+    accept_human_group_prob: 0.58   # G_human 在 6 组互斥竞争中的胜出概率门槛
+    reject_human_group_prob: 0.32   # 低于此值直接一票否决，记录对应硬负向原因
+    accept_logit_margin: 0.45       # L_human - max(L_non_human) 最小裕度
+    min_human_sigmoid_prob: 0.04    # 绝对真人语义最低门槛（防止空白背景碰巧相对胜出）
+    groups:
+      G_human:
+        - "a real-life photograph of a human face"
+        - "a portrait photo of a real human person"
+        - "close-up photo of a real man, woman, or child head and shoulders"
+      G_primate:
+        - "a monkey face, macaque, baboon, or chimpanzee"
+        - "an ape, gorilla, orangutan, or primate animal"
+        - "a furry monkey head in a zoo or forest"
+      G_animal:
+        - "a cat face, dog face, or domestic pet snout"
+        - "an animal head with fur, whiskers, or snout"
+      G_flora:
+        - "a flower, sunflower, daisy, blossom, or colorful petals"
+        - "a close-up of plants, leaves, bouquet, or botanical flora"
+      G_artificial:
+        - "a statue, stone sculpture, bronze bust, or clay figure"
+        - "a doll, plush toy, action figure, mannequin, or wax figure"
+      G_2d_media:
+        - "an anime character, cartoon illustration, or comic drawing"
+        - "a printed portrait on a book cover, poster, ID card, or paper document"
+        - "a face displayed inside a mobile phone screenshot or app UI"
+
+  group_photo_rules:
+    min_valid_faces: 2
+    min_foreground_face_area_ratio: 0.0035  # 最大人脸占全图面积 ≥ 0.35%
+    secondary_to_primary_area_ratio: 0.22   # 第二大人脸面积 ≥ 最大人脸面积的 22%（过滤背景路人）
+    crowd_mode_min_faces: 4                 # ≥4 人团建合照时，允许前3人中位数与最大脸比值 ≥ 16%
+    crowd_median_to_max_ratio: 0.16
+
+  body_fallback:
+    enabled: true                           # 当未检出正脸（唯美背影/侧身）时的高门槛补充
+    min_sigmoid_prob: 0.22
+    min_margin_over_negatives: 1.10
+    positive_prompts:
+      - "a real photograph of a person seen from behind or side view"
+      - "a real human standing or walking in a photograph"
+    negative_prompts:
+      - "a monkey, ape, gorilla, or wild animal"
+      - "a statue, sculpture, scarecrow, mannequin, or doll"
+      - "an empty landscape or scenery with no people"
+
+# ==============================================================================
+# 3. 跨类优先级与抑制矩阵 (防止手机截图/纸质文档污染生活相册)
+# ==============================================================================
+suppression_rules:
+  when_screenshot:
+    trigger_confidence: 0.72
+    suppress_tags:
+      - "人物"
+      - "合照"
+      - "风景"
+      - "宠物"
+      - "植物"
+      - "天空"
+      - "旅游照片"
+  when_document:
+    trigger_confidence: 0.76
+    suppress_tags:
+      - "风景"
+      - "植物"
+      - "天空"
+    # 若文档照中真人脸面积 < 5%（如身份证件上的小头像、教材插图），同样抑制人物/合照；
+    # 若真人占比较大（如真人手持奖状/证书合影），则保留人物标签！
+    suppress_person_if_max_face_area_below: 0.05
+
+# ==============================================================================
+# 4. 旅游照片时空聚类与行程会话规则
+# ==============================================================================
+travel_rules:
+  grid_size_km: 15.0
+  min_distinct_months_for_home: 2   # 跨越 ≥2 个不同月份出现过的城市网格自动归为常驻地（家庭/老家/办公地）
+  min_distinct_days_for_home: 6     # 或累计在不同日期出现 ≥6 天且占比高
+  manual_home_locations: []         # 可选手动补充常驻坐标: [{name: "家", lat: 31.23, lon: 121.47, radius_km: 35}]
+  min_travel_distance_km: 60.0      # 离开所有常驻地 > 60km 触发异地行程
+  trip_session_max_gap_hours: 36.0  # 同一次旅行允许的最大时间间隔（把期间无GPS的相机实拍照片纳入行程）
+  use_folder_name_hints: true
+  folder_keywords:
+    - "旅游"
+    - "旅行"
+    - "度假"
+    - "出行"
+    - "trip"
+    - "travel"
+    - "vacation"
+    - "tour"
+
+# ==============================================================================
+# 5. 九大业务类别语义 Prompt 与融合阈值
+# ==============================================================================
+categories:
+  是否手机截图:
+    min_score: 0.70
+    screenshot_common_widths: [720, 750, 828, 1080, 1125, 1170, 1179, 1200, 1206, 1242, 1260, 1284, 1290, 1320, 1440]
+    positive_prompts:
+      - "a mobile phone screenshot showing app user interface, buttons, and status bar"
+      - "a smartphone screen capture of chat messages, social media feed, or web page"
+      - "a digital user interface screenshot with battery icon, clock, and menus"
+    negative_prompts:
+      - "a real camera photograph of natural life, people, or outdoor scenery"
+      - "a physical paper document placed on a wooden desk or table"
+
+  文档:
+    min_sigmoid_prob: 0.14
+    min_logit_margin: 0.45
+    min_ocr_boxes_boost: 5          # OCR 检出 ≥5 行规整文本时给予融合加分
+    positive_prompts:
+      - "a photo of a physical paper document, printed contract, letter, or book page"
+      - "a paper receipt, invoice, ticket, ID card, or certificate on a table"
+      - "a whiteboard with handwriting or presentation slide projected on a screen"
+    negative_prompts:
+      - "a street scene with shop signs or outdoor buildings"
+      - "a mobile phone app UI screenshot"
+      - "a portrait of a person or natural landscape"
+
+  人物:
+    # 主要由三道人脸门禁 + body_fallback 驱动
+    min_primary_face_area_ratio: 0.0030
+
+  合照:
+    # 主要由 face_gates.group_photo_rules 驱动（≥2 张经门禁2确认的真人脸 + 面积比防路人）
+    enabled: true
+
+  风景:
+    min_sigmoid_prob: 0.12
+    min_logit_margin: 0.35
+    max_face_area_ratio_suppress: 0.09   # 若单人大头特写占画面 >9%，不标为风景
+    positive_prompts:
+      - "a scenic landscape photograph of mountains, lakes, ocean, rivers, or forest"
+      - "a wide outdoor cityscape, skyline, architectural landmark, or countryside view"
+      - "a panoramic nature scenery photograph"
+    negative_prompts:
+      - "an indoor room selfie, close-up object, food plate, or paper document"
+      - "a close-up macro photo of a single flower or potted plant"
+
+  宠物:
+    min_sigmoid_prob: 0.14
+    min_logit_margin: 0.55
+    positive_prompts:
+      - "a real domestic pet cat or kitten in a photograph"
+      - "a real domestic pet dog or puppy in a photograph"
+      - "a pet rabbit, hamster, guinea pig, or pet parrot at home"
+    negative_prompts:
+      - "a wild zoo animal such as a monkey, ape, deer, bear, elephant, or tiger"
+      - "a plush stuffed animal toy, cartoon meme, statue, or illustration"
+      - "a human person with no animals"
+
+  植物:
+    min_sigmoid_prob: 0.15
+    min_logit_margin: 0.50
+    strict_when_face_area_above: 0.015   # 有人像前景时提高门槛，防止公园背景树叶被误标为植物
+    positive_prompts:
+      - "a close-up photograph focusing on blooming flowers, petals, or a flower bouquet"
+      - "a photograph whose main subject is a potted plant, green leaves, succulent, or botanical specimen"
+      - "a vibrant flower garden or cherry blossom branches as the main subject"
+    negative_prompts:
+      - "a portrait of people standing outdoors with distant trees in the background"
+      - "a distant mountain landscape or city street"
+      - "cooked vegetables or food on a plate"
+
+  天空:
+    min_sigmoid_prob: 0.15
+    min_logit_margin: 0.45
+    check_upper_crop: true               # 结合上半 2/3 区域复核天空显著性
+    max_face_area_ratio_suppress: 0.06
+    positive_prompts:
+      - "a photograph featuring blue sky and white clouds as a prominent subject"
+      - "a dramatic sunset, sunrise, golden glow, orange twilight sky, or rainbow"
+      - "a night sky filled with stars or the Milky Way"
+    negative_prompts:
+      - "an indoor room, white wall, ceiling, or paper document"
+      - "a street level close-up photo where the sky is barely visible"
+
+  旅游照片:
+    # 优先由 GPS 常驻地距离 + Trip Session 行程会话触发；无 GPS 时采用以下高门槛强视觉特征兜底
+    visual_fallback_min_sigmoid_prob: 0.22
+    visual_fallback_min_logit_margin: 0.80
+    positive_prompts:
+      - "a travel vacation photograph at a famous tourist landmark, historic monument, or scenic resort"
+      - "view through an airplane cabin window over wing and clouds, or a boarding pass at an airport"
+      - "tourists posing at a scenic viewpoint, tropical beach resort, or ancient temple"
+    negative_prompts:
+      - "an ordinary indoor office desk, home bedroom, kitchen meal, or paper document"
+      - "a close-up mobile screenshot or everyday household object"

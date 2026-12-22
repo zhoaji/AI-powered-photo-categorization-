@@ -1,0 +1,350 @@
+# Local NAS Photo Classification System — Architecture Guide
+
+面向 **NAS 海量照片本地自动分类** 的高精度、可扩展、模型解耦架构文档。  
+当前目标运行环境：**NVIDIA Jetson Orin 系列（16GB 统一内存，JetPack 6 / L4T R36.4.7）**。
+
+---
+
+## 1. 项目目标与分类范围
+
+### 1.1 目标分类（多标签，受控共存与抑制）
+
+系统输出以下 9 个业务类别（支持多标签共存，同时通过**跨类抑制矩阵**防止逻辑污染，例如防止“风景截图”污染“风景/旅游相册”）：
+
+1. `人物`（单人/多人真实前景人物）
+2. `合照`（≥ 2 名有效真实前景人物，排除远景路人与屏幕/海报人像）
+3. `是否手机截图`（手机/平板屏幕截图、长截图、App 界面截屏）
+4. `文档`（纸质文件、合同、发票、书页、证件、白板、现场拍摄的 PPT）
+5. `风景`（自然风光、城市天际线、户外建筑环境）
+6. `宠物`（猫、狗、兔子、仓鼠等真实家养宠物，排除野生/动物园动物与玩偶）
+7. `植物`（以花卉、绿植、盆栽、树木叶片特写为**拍摄主体**）
+8. `天空`（以蓝天白云、日落晚霞、星空、彩虹为**显著视觉主体**）
+9. `旅游照片`（离开常驻地的行程照片或具备强旅行特征的照片）
+
+### 1.2 核心质量要求
+
+- **高精确率，严控典型误判**：
+  - 禁止将**花朵、玩偶、雕塑、插画、车轮**误判为“人脸/人物”。
+  - 禁止将**猴子、猩猩等灵长类**误判为“人物”，同时也禁止将其误判为家养“宠物”。
+  - 禁止将**手机截图中的头像/网图人像**或**海报/电视屏幕人像**混入真实生活“人物/合照”。
+  - 禁止将**微信/社交软件保存的无 EXIF 照片**与**真实手机截图**混判。
+  - 禁止将**单人打卡照 + 远景小路人**误判为“合照”。
+  - 禁止将**搬家/探亲等第二常驻地日常照**或**出差当天在家的截图**误染为“旅游照片”。
+- **前后端与模型完全解耦**：前端只消费标准化业务标签与检索结果；更换底层模型或新增分类时前端零改动，支持新老模型**后台影子重索引与 A/B 对比**。
+- **完全本地化与原图零侵入**：NAS 目录只读挂载，所有数据不出局域网，适配 Jetson 16GB 统一内存约束。
+
+---
+
+## 2. 当前设备基线与 Jetson 专属资源优化
+
+### 2.1 硬件/软件实测基线
+
+| 维度 | 实测规格 |
+| :--- | :--- |
+| CPU | 8 核 ARM Cortex-A78AE (`aarch64`, 最高 1.984 GHz) |
+| GPU / 加速栈 | `Orin (nvgpu)`，CUDA `12.6` + cuDNN `9.3.0` + TensorRT `10.3.0` |
+| 电源模式 | `MAXN` |
+| 内存（CPU/GPU 共享） | 总计 `15 GiB`，当前可用 `7.5 GiB`（另有 `7.6 GiB` zram swap） |
+| 存储 | NVMe `468 GiB`，可用 `162 GiB` |
+| 运行时 | Python `3.10.12`、`docker` 已安装 |
+
+> [!WARNING]
+> **实测发现的 3 个 Jetson 环境关键约束**
+> 1. **NumPy ABI 冲突**：系统 Python 存在 `numpy 2.2.6` 与系统 `cv2`（基于 NumPy 1.x 编译）冲突，必须使用独立虚拟环境或 JetPack 6 容器隔离。
+> 2. **ARM64 GPU 轮子源**：标准 PyPI 上的 `torch` / `onnxruntime-gpu` 在 `aarch64` 下通常无 Tegra GPU 支持，必须使用 JetPack 6 (`cu126`) 官方源或直接基于系统已有的 `tensorrt 10.3.0` 运行引擎。
+> 3. **多进程 CUDA Context 开销**：在 Jetson 统一内存架构下，**每多开一个独立 CUDA 进程会额外消耗 300~500 MB 固定上下文内存**。因此模型层必须在逻辑上解耦（独立 Provider 接口），但在本机部署时**共享同一个推理 Worker 进程与单个 CUDA Context**（同时保留切换为远程 `http://` 推理节点的能力）。
+
+### 2.2 统一内存预算（视觉/文本编码器拆分优化，常驻 ≤ 3.5 GB）
+
+`SigLIP 2 SO400M` 包含图像编码器与多语言文本编码器两部分。批量扫描照片时分类 Prompt 是固定的，因此采用**“启动时预计算全部 Prompt 文本向量并落盘缓存，批处理期间卸载 Text Tower、仅常驻 Vision Tower”**的策略，可额外节省 `~600~800 MB` 统一内存：
+
+| 组件 | 推荐规格 | 预计内存/显存占用 | 加载策略 |
+| :--- | :--- | :--- | :--- |
+| 语义图像主干 | `SigLIP 2 SO400M-patch14-384` **Vision Tower** (TRT FP16) | `~0.85 GB` | 推理 Worker 常驻（空闲可卸载） |
+| 语义文本编码器 | `SigLIP 2 SO400M` **Text Tower** (ONNX/TRT) | `~0.75 GB` | **启动预计算 Prompt 后卸载**；仅实时语义搜图时按需唤醒 |
+| 轻量备选主干 | `SigLIP 2 Base-patch16-224` Vision Tower (TRT FP16) | `~0.30 GB` | 配置一键切换 |
+| 人脸检测 + 关键点 | `SCRFD-10G` (TRT / ONNX CUDA FP16, `640x640`) | `~0.15 GB` | 与主干共享同一 CUDA Context |
+| 轻量文本检测 | `PP-OCRv5 mobile_det` (仅 Det) | `~0.10 GB` | 与主干共享同一 CUDA Context |
+| Core API + 数据库 | FastAPI + SQLite(WAL) + LanceDB | `~0.40 GB` | 常驻（纯 CPU 进程，不占 CUDA Context） |
+| 疑难复核 VLM（可选） | `Qwen3-VL-2B` / `SmolVLM2-2.2B` (4-bit) | `~1.8 ~ 2.5 GB` | **仅灰区队列非空且批扫描暂停时按需拉起，完事即卸载** |
+
+---
+
+## 3. 总体解耦架构
+
+采用 **「Core 业务编排层 + 统一协议推理层（本地单 Context / 远程 HTTP 可切换） + 文件与内容双层版本化存储」** 设计：
+
+```mermaid
+flowchart TD
+    UI["前端 Web UI / NAS 相册客户端"] -->|REST API 业务标签/查询| API
+
+    subgraph Core["Core 业务与编排进程 (纯 CPU, 无 CUDA 开销)"]
+        API["REST API 网关"]
+        Scanner["两阶段扫描器\nPass 1: 文件去重 + EXIF/GPS全局行程聚类\nPass 2: 视觉推理调度"]
+        Pre["多尺度预处理层\n(HEIC/RAW快速提图 + 1280px保比例工作图缓存)"]
+        Fusion["融合决策引擎 (Fusion Engine)\n对比度门禁 + 跨类抑制矩阵 + 可选线性校准头"]
+    end
+
+    subgraph Inference["Inference 推理进程 (本机单 CUDA Context 或 远程 GPU 节点)"]
+        Router["Provider Router (local:// 或 http://)"]
+        Emb["EmbeddingProvider\n(SigLIP 2 Vision FP16 + 预缓存Prompt向量)"]
+        Face["FaceProvider\n(SCRFD-10G + 5关键点几何门禁)"]
+        Text["TextDetProvider\n(PP-OCRv5 mobile_det)"]
+        VLM["VerifierProvider (灰区懒加载)\n(Qwen3-VL-2B 4-bit)"]
+    end
+
+    subgraph Storage["数据与缓存存储层 (本地 NVMe)"]
+        DB[("SQLite WAL\nphoto_files / photos / trips\nphoto_signals / photo_tags / review_queue")]
+        Vec[("LanceDB\nembeddings_{model_id}")]
+        Cache[("NVMe 工作图缓存\n1280px WebP + 长图切片策略")]
+    end
+
+    NAS[("NAS 照片库 (SMB/NFS 只读挂载 :ro)\n过滤 @eaDir / #recycle / LivePhoto伴生视频")] --> Scanner
+    API --> DB
+    API --> Scanner
+    Scanner --> Pre
+    Pre --> Cache
+    Pre --> DB
+    Scanner --> Router
+    Router --> Emb & Face & Text
+    Emb --> Vec & DB
+    Face --> DB
+    Text --> DB
+    Fusion --> DB & Vec
+    Fusion -->|仅 1%~3% 灰区冲突框| VLM
+    VLM --> DB
+```
+
+### 3.1 关键工程补充设计
+
+1. **文件内容与文件路径分离（解决 NAS 移动/重命名/重复备份痛点）**
+   - NAS 用户经常整理重命名目录（如把 `未整理` 改为 `2025新疆`），或在不同备份目录存有重复照片。
+   - 拆分为 `photo_files`（路径级）与 `photos`（内容 `blake3` 哈希级）：**重命名、移动文件夹或跨目录重复照片命中已有哈希时，0 次 GPU 重复推理**，历史标签与人工纠偏结果自动继承。
+   - **NAS 掉线保护**：增量扫描前校验挂载点哨兵与文件骤降比例；若 SMB/NFS 意外断连导致目录为空，立即中止扫描并告警，**严禁误清空或误标记数据库**。
+2. **多尺度保真工作图缓存（修复小缩略图导致合照漏检与长截图失真问题）**
+   - **为什么不能只生成 `384px` 缩略图？**
+     - 10 人合照若缩到 `384px`，单张人脸仅 `12px`，`SCRFD` 会漏检且裁剪后无法分辨人猴/花朵；
+     - `1080×6000` 的手机长截图若按长边缩到 `384px`，宽度仅剩 `69px`，文字与 UI 完全糊成色块。
+   - **正确做法**：
+     - 针对 `HEIC/HEIF`（`pillow-heif` 转 sRGB）与相机 `RAW`（直接提取内嵌预览 JPEG，耗时 `< 10ms`，避免 `500ms+` 全量解码），在本地 NVMe 生成 **长边 `1280px`（WebP 质量 82，单张约 `80~140 KB`）** 的工作缓存图。
+     - **超长图保护**：当 `max(w,h) / min(w,h) > 2.2`（典型长截图/长文档）时，限制**短边 ≥ `720px`**，并在送入 `SigLIP 2` 时抽取「顶部窗口（含手机状态栏）+ 中部窗口」双切片特征取最大响应，彻底解决长截图拉伸变形失真。
+     - 10 万张照片的工作图缓存仅占约 `10~14 GB` NVMe（当前剩余 `162 GB` 充裕），也可配置为“推理完仅保留 `384px` 前端展示缩略图、自动清理 `1280px` 临时工作图”。
+3. **两阶段全局扫描（解决旅游常驻地冷启动问题）**
+   - **Pass 1（纯 I/O + EXIF 秒级扫描）**：过滤群晖 `@eaDir`、威联通 `.@__thumb`、`#recycle` 及 Live Photo 伴生短视频，快速提取全库拍摄时间与 GPS（剔除 `(0,0)` 非法坐标），先完成全局**多常驻地识别**与**旅游行程会话（Trip Session）切分**。
+   - **Pass 2（GPU 批处理视觉推理）**：按批次执行视觉编码、人脸检测、裁剪对抗复核与多标签融合。
+
+---
+
+## 4. 高精度核心设计：三道门禁防误判机制（升级版）
+
+针对 **“花被认成人脸”、“猴子被认成人”、“玩具/雕塑/屏幕海报被认成人”**，建立三级交叉校验漏斗：
+
+```mermaid
+flowchart LR
+    Img["1280px 保真工作图"] --> G1["门禁 1: SCRFD-10G (640/960)\n高置信度 + 5关键点拓扑校验"]
+    G1 -->|0 人脸| BodyFallback["无正脸分支:\n高阈值背影/侧脸校验\n(强负向排除猴子/雕像/截图)"]
+    G1 -->|疑似人脸框| Crop["基于 1280px 图外扩 1.8x 裁剪"]
+    Crop --> G2["门禁 2: SigLIP 2 分组对比度竞争\nSoftmax(Human vs 花卉/灵长类/宠物/雕像玩偶/屏幕印刷品)"]
+    G2 -->|P_human 胜出且绝对分达标| ValidFace["确认为真实生活人物"]
+    G2 -->|负向组胜出| Reject["一票否决\n记录精细原因如 primate / flower / screen_2d"]
+    G2 -->|熵高/灰区冲突| G3["门禁 3: 灰区 VLM 懒加载复核\n输出严格 JSON 判决"]
+    G3 --> ValidFace
+    G3 --> Reject
+```
+
+### 4.1 门禁 1：检测器置信度与 5 关键点几何拓扑校验
+- 主人脸检测阈值 `≥ 0.72`；多人场景下同图次要人脸允许下探至 `0.60`（用于召回合照边缘人物，但**必须**通过门禁 2）。
+- 几何与关键点约束：
+  - 基于 `1280px` 工作图，人脸框短边 `≥ 28px`（等价原图约 `80px+`），过滤极远景蚂蚁路人。
+  - 宽高比 `0.60 ≤ w / h ≤ 1.45`。
+  - 5 关键点拓扑：双眼位于鼻尖上方、嘴角位于鼻尖下方、两眼水平间距占框宽 `18% ~ 68%`、鼻尖到两眼连线偏移不过度畸变（直接淘汰大部分对称圆花盘与车轮）。
+
+### 4.2 门禁 2：裁剪区域分组对比度竞争（Group Contrastive Verification）
+> **改进点说明**：`SigLIP 2` 原始余弦相似度区间较窄且不同 Prompt 存在先验偏置，直接用原始分数相减不够稳健。因此对全图多标签采用 **校准 Sigmoid 概率**，而对“单个裁剪框究竟是不是真人”这一**互斥分类问题**，采用 **带温度系数的分组 Logit Softmax 竞争 + 最低绝对人类 Logit 双重门限**。
+
+将候选框在 `1280px` 工作图上外扩 `1.8x`（保留耳朵、毛发、肩膀、花瓣或相框边缘上下文），计算以下 **6 个互斥语义组** 的组内最大 Logit `L_g`，再做组间 Softmax `P_g = softmax(L_g / τ)`：
+1. **`G_human`（真实人类）**：`a real life photograph of a human face`, `a real person's head and shoulders`
+2. **`G_primate`（灵长类动物）**：`a monkey, macaque, ape, gorilla, chimpanzee, baboon, orangutan`
+3. **`G_animal`（宠物与其他动物）**：`a cat, dog, pet face, wild animal`
+4. **`G_flora`（花卉与植物）**：`a flower, sunflower, daisy, blossom, petals, plant, Pareidolia object`
+5. **`G_artificial`（雕塑/玩偶/假人）**：`a statue, sculpture, stone carving, doll, plush toy, action figure, mannequin, robot`
+6. **`G_2d_media`（二次元/屏幕翻拍/印刷品）**：`an anime character, cartoon, illustration, painting, poster, ID photo on paper, face displayed on a phone screen or TV`
+
+**判决规则**：
+- **确认真人**：`L_human ≥ T_abs_human` 且 `P_human ≥ 0.70` 且 `L_human - max(L_non_human) ≥ M_accept`
+- **明确否决**：`max(L_non_human) > L_human` 或 `P_human ≤ 0.30` → 一票否决，并记录胜出的负向组（如 `rejected:G_primate`、`rejected:G_flora`、`rejected:G_2d_media`）
+- **灰区待审**：其余边界样本写入 `review_queue`，交由门禁 3 VLM 复核。
+
+### 4.3 无正脸人物补充与门禁 3（灰区 VLM 复核）
+- **无正脸补充（唯美背影/大侧脸）**：当 `SCRFD` 未检出正脸时，仅在非截图、非文档前提下，要求全图 `G_human_body_back_view` 同时大幅领先于 `G_primate`、`G_artificial` 与纯风景分，才允许打上 `人物`（且无正脸分支默认不单独触发 `合照`，除非后续接入人体框检测或 VLM 确认）。
+- **门禁 3（VLM 懒加载）**：仅针对占全量 `1%~3%` 的灰区样本，在主扫描队列空闲时拉起 4-bit 轻量 VLM 给出最终 JSON 裁决，完毕立即卸载释放统一内存。
+
+---
+
+## 5. 九大类别判定矩阵与跨类抑制规则
+
+### 5.1 跨类优先级与抑制矩阵（防止相册污染）
+
+| 先决高置信类别 | 默认抑制行为（均可在 `taxonomy.yaml` 开关） | 设计原因 |
+| :--- | :--- | :--- |
+| **`是否手机截图 = True`** | 默认抑制 `风景`、`天空`、`植物`、`旅游照片`；若截图内检出人脸（如聊天视频/公众号配图/小红书截图），标记在 `signals` 中但**默认不归入生活 `人物`/`合照`** | 避免打开“人物/风景/旅游”相册全是网图截屏与聊天截图 |
+| **`文档 = True`** | 默认抑制 `风景`、`天空`、`植物`；纸质证件/书页上的印刷小头像（命中 `G_2d_media` 或占比较小）**不归入生活 `人物`/`合照`** | 避免身份证复印件、宣传单、带插图的教材污染人物相册 |
+
+### 5.2 各类别精细判定逻辑
+
+| 类别 | 主判定信号 | 防误判与边界优化细节 |
+| :--- | :--- | :--- |
+| **1. 是否手机截图** | ① 无相机 `Make/Model` 与曝光三要素 EXIF；<br>② PNG 格式、路径/文件名含 `Screenshot/截屏/screen`、或像素精确匹配主流手机/平板分辨率及超长图比例 (`h/w > 2.2`)；<br>③ 顶部切片 + 全图 `SigLIP 2` UI/状态栏语义分 | **区分微信保存的生活原图**：微信压缩图也无 EXIF 且常为 JPG，必须靠 **UI 语义分 + `PP-OCR det` 规整排版密度** 区分；无 UI 且像自然实拍的归入正常照片而非截图 |
+| **2. 文档** | 先排除纯手机 App 截图；`SigLIP 2` 命中纸质文档/合同/发票收据/书页/手写笔记/证件/白板/现场实拍投影 PPT + `PP-OCR det` 文本行密度达标 | **过滤街头招牌与商品包装**：要求文本行具备多行段落分布或纸张/屏幕边界语义，避免街拍路牌误判为文档 |
+| **3. 人物** | 非截图/非纯文档前提下：通过三道门禁的**真实生活人脸 ≥ 1** 且最大人脸面积占比 `≥ 0.5%`；或高置信无正脸真人背影补充 | `G_flora` / `G_primate` / `G_artificial` / `G_2d_media` 四组硬负向拦截花、猴、雕像、海报与屏幕人像 |
+| **4. 合照** | 通过三道门禁的**真实生活人脸 ≥ 2**，且满足前景一致性约束 | **双指标过滤背景路人**：① 第二大人脸面积 `≥` 最大人脸面积的 `22%~25%`（3人以上团建大合照则要求前 3 张人脸面积中位数达标且无单张超大特写垄断）；② 次要人脸框短边像素达标 |
+| **5. 宠物** | `SigLIP 2` 命中家养真实宠物（猫、狗、宠物兔、仓鼠、龙猫、宠物鹦鹉等） | **双重负向排除**：既排除毛绒玩具/卡通表情包，也**显式排除动物园/野生动物（猴子、鹿、大象、猛禽等）**与餐桌食物 |
+| **6. 植物** | `SigLIP 2` **特写/主体级 Prompt**（花卉微距、盆栽绿植、花束、植物叶片主体）高于背景级风景 Prompt | 叠加主体约束：若存在大面积前景人物（`max_face_area > 1.5%`，如公园人像打卡），提高植物触发阈值，避免草木背景误标（赏花人像多标签共存需花海/花束强显著度） |
+| **7. 天空** | 全图 + **上半 2/3 裁剪区** `SigLIP 2` 均高分命中蓝天白云、日落晚霞、火烧云、星空银河、彩虹 | 过滤“街拍顶部露出一小条灰白阴天”的假阳性；要求无大面积室内/文档特征且人脸占比受控 |
+| **8. 风景** | `SigLIP 2` 命中自然风光（山海湖林雪漠）或城市风光（天际线、古建筑群、大桥夜景） | 若单人大头自拍占满画面（如 `max_face_area > 8%`），自动抑制风景标签；中小比例人物全身打卡照允许 `旅游 + 人物/合照 + 风景` 多标签共存 |
+| **9. 旅游照片** | **多常驻地时空聚类 + 行程会话（Trip Session）为主，强视觉特征为辅**：<br>① **多常驻地识别**：按空间网格（~15km）统计照片出现的**独立月份数/周数**，自动把家庭住址、父母家、长期办公地或历史居住城市均识别为**常驻地（Resident Locations）**（支持配置文件手动指定补充）；<br>② **行程切分**：连续离开所有常驻地 `> 60 km` 的照片序列聚合成一次 `Trip [start_time, end_time]`；处于该时间窗内、有相机 EXIF 且非截图/非文档的无 GPS 照片自动继承旅游标签；<br>③ NAS 父文件夹名辅助提示（可选开关，如目录名含 `旅行/旅游/三亚/日本` 等）；<br>④ 完全无 GPS 且无行程上下文时，仅高阈值命中机舱舷窗、登机牌/火车票、著名景区地标时打标 | 彻底解决“搬家换城市后全变旅游照”、“回老家过周末变旅游照”以及“出差当天上午在家截屏被传染成旅游照”三大痛点 |
+
+---
+
+## 6. 建议的标准化目录结构
+
+```text
+photo analysis/
+├── README.md                    # 本架构文档
+├── PLAN.md                      # 分阶段详细实施计划与验收标准
+├── configs/
+│   ├── models.yaml              # 模型注册表（模型ID、local/http模式、尺寸、批大小、卸载超时）
+│   └── taxonomy.yaml            # 9大类别 Prompt 组、6组防误判硬负向词、跨类抑制矩阵、常驻地配置
+├── src/
+│   ├── core/
+│   │   ├── config.py            # 配置加载与热重载校验
+│   │   ├── db.py                # SQLite WAL 数据层（文件与内容哈希分离、版本化信号）
+│   │   ├── vector_store.py      # LanceDB 向量存储抽象（按 model_id 隔离）
+│   │   ├── scanner.py           # NAS 安全挂载校验、@eaDir过滤、blake3哈希去重
+│   │   ├── trip_cluster.py      # Pass 1: 多常驻地推断与旅游行程会话（Trip Session）切分
+│   │   ├── exif_rules.py        # EXIF 提取、截图特征判定、HEIC/RAW 元数据解析
+│   │   ├── thumbnails.py        # 1280px 保真工作图 + 超长截图双窗口切片生成
+│   │   ├── fusion.py            # 对比度门禁、跨类抑制矩阵与 9 分类融合决策引擎
+│   │   └── calibration.py       # 可选：基于冻结向量的轻量 Linear Probe 个人数据校准头
+│   ├── providers/               # 标准化模型抽象接口与实现（共享单 CUDA Context 或远程调用）
+│   │   ├── base.py              # ABC: EmbeddingProvider / FaceProvider / TextDetProvider / VerifierProvider
+│   │   ├── siglip_provider.py   # SigLIP 2 (Vision TRT FP16 + 启动预缓存文本向量)
+│   │   ├── scrfd_provider.py    # SCRFD-10G 人脸与 5 关键点几何门禁
+│   │   ├── ocr_det_provider.py  # PP-OCRv5 mobile_det 文本行布局检测
+│   │   └── vlm_provider.py      # 灰区 VLM 复核（按需懒加载 / 空闲自动卸载）
+│   ├── worker/
+│   │   └── pipeline.py          # Pass 1 & Pass 2 异步批处理、断点续跑、影子重索引队列
+│   └── api/
+│       ├── main.py              # FastAPI 入口
+│       └── schemas.py           # 面向前端的稳定业务 DTO（零模型细节暴露）
+├── scripts/
+│   ├── check_env.py             # Jetson CUDA 12.6 / TRT 10.3 / HEIC / OpenCV 环境自检
+│   ├── export_trt.py            # ONNX 导出与 TensorRT 10.3 FP16 Engine 构建
+│   ├── benchmark.py             # 吞吐量与 Jetson 统一内存水位压测
+│   ├── eval_hard_cases.py       # 难例与人工纠偏黄金集（Golden Set）回归评测
+│   └── train_probe.py           # 可选：利用人工纠偏样本在冻结向量上秒级训练校准分类头
+├── tests/
+│   └── fixtures/                # 本地难例测试集（花/猴/雕像/长截图/微信图/合照等，不提交敏感图）
+└── docker/
+    └── docker-compose.yml       # 容器化部署编排（NAS 只读挂载 :ro）
+```
+
+---
+
+## 7. 数据库核心表设计（去重、版本隔离与纠偏闭环）
+
+```sql
+-- 1. 唯一图像内容表（以 blake3 内容哈希为主键：移动/重命名/重复文件零重复推理）
+CREATE TABLE photos (
+    photo_id      TEXT PRIMARY KEY,          -- blake3 content hash
+    width         INTEGER,
+    height        INTEGER,
+    aspect_ratio  REAL,
+    mime_type     TEXT,
+    taken_at      TEXT,
+    gps_lat       REAL,                      -- 已清洗剔除 (0,0) 非法坐标
+    gps_lon       REAL,
+    has_camera_exif INTEGER DEFAULT 0,       -- 是否包含真实相机 Make/Model/曝光参数
+    exif_json     TEXT,
+    trip_id       TEXT,                      -- 关联推断出的旅游行程会话 ID（可为空）
+    work_img_path TEXT,                      -- 1280px NVMe 工作缓存路径
+    thumb_path    TEXT,                      -- 前端展示缩略图路径
+    status        TEXT DEFAULT 'pending',    -- pending / indexed / error
+    updated_at    TEXT
+);
+
+-- 2. NAS 文件路径映射表（支持同一张照片在 NAS 多个备份目录共存、移动检测与掉线软删除保护）
+CREATE TABLE photo_files (
+    file_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_path     TEXT NOT NULL UNIQUE,
+    photo_id      TEXT NOT NULL REFERENCES photos(photo_id),
+    file_size     INTEGER,
+    mtime         REAL,
+    folder_hint   TEXT,                      -- 父目录名特征
+    is_missing    INTEGER DEFAULT 0,         -- 软标记缺失，防止挂载波动丢数据
+    last_seen_at  TEXT
+);
+
+-- 3. 旅游行程会话表（由 Pass 1 全局时空聚类生成）
+CREATE TABLE trips (
+    trip_id       TEXT PRIMARY KEY,
+    start_at      TEXT NOT NULL,
+    end_at        TEXT NOT NULL,
+    center_lat    REAL,
+    center_lon    REAL,
+    dist_from_home_km REAL,
+    photo_count   INTEGER
+);
+
+-- 4. 模型原始信号表（按 model_id 严格隔离，支持新老模型共存与秒级重跑 Fusion）
+CREATE TABLE photo_signals (
+    photo_id      TEXT NOT NULL,
+    signal_type   TEXT NOT NULL,             -- face_gate1 / face_crop_gate2 / text_det / siglip_global / vlm_gate3
+    model_id      TEXT NOT NULL,             -- e.g. scrfd_10g_fp16, siglip2_so400m_fp16
+    payload_json  TEXT NOT NULL,             -- 框、关键点、6组对比度Logit、拒识原因等
+    created_at    TEXT,
+    PRIMARY KEY (photo_id, signal_type, model_id)
+);
+
+-- 5. 最终业务标签表（前端唯一消费源 + 人工纠偏黄金样本沉淀）
+CREATE TABLE photo_tags (
+    photo_id         TEXT NOT NULL,
+    tag              TEXT NOT NULL,          -- 9大业务类别枚举（若为人工显式移除则 state='rejected'）
+    state            TEXT DEFAULT 'active',  -- active (命中) / rejected (人工显式排除某误判标签!)
+    confidence       REAL NOT NULL,
+    source           TEXT NOT NULL,          -- rule / fusion / probe / vlm / user
+    schema_version   TEXT NOT NULL,          -- taxonomy 配置版本
+    is_user_override INTEGER DEFAULT 0,      -- 1 = 人工锁定（正向添加或显式剔除均不再被重算覆盖）
+    evidence_json    TEXT,                   -- 可解释依据（供调试与前端展示）
+    updated_at       TEXT,
+    PRIMARY KEY (photo_id, tag)
+);
+
+-- 6. 灰区 VLM 复核队列
+CREATE TABLE review_queue (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    photo_id      TEXT NOT NULL,
+    reason        TEXT NOT NULL,             -- e.g. face_crop_ambiguous
+    crop_bbox     TEXT,
+    status        TEXT DEFAULT 'queued',     -- queued / processing / done / failed
+    result_json   TEXT,
+    created_at    TEXT
+);
+```
+
+> [!TIP]
+> **人工纠偏的正向与负向锁定 (`state = 'active' | 'rejected'`)**：在早期版本中，用户如果把一张“误判为人物的花”删掉 `人物` 标签，若直接物理删除该行，下次重算规则时又会被重新打上 `人物`！加入 `state = 'rejected'` + `is_user_override = 1` 后，**人工删掉的误判标签会被永久记住，且可直接导出作为负样本回归测试集和线性校准头的训练数据**。
+
+---
+
+## 8. 标准化 REST API 契约（前端唯一依赖）
+
+- `GET /api/v1/health`：返回服务健康度、当前激活模型版本（运维字段）与统一内存水位。
+- `POST /api/v1/jobs/scan`：触发 NAS 目录两阶段增量/全量扫描任务。
+- `GET /api/v1/jobs/{job_id}`：查询扫描/重索引进度、吞吐速度与灰区队列长度。
+- `GET /api/v1/photos?tags=旅游照片,合照&match=all&page=1`：按多标签筛选照片（自动过滤 `state='active'` 且 `is_missing=0`）。
+- `GET /api/v1/photos/{photo_id}`：返回照片元数据、文件路径列表、最终标签及可解释依据 `evidence`。
+- `PATCH /api/v1/photos/{photo_id}/tags`：人工添加标签（置 `active, is_user_override=1`）或剔除误标（置 `rejected, is_user_override=1`）。
+- `POST /api/v1/admin/refuse`：不重跑图片推理，仅基于新 `taxonomy.yaml` 秒级重算全库 `Fusion Engine`。
+- `POST /api/v1/admin/reindex`：对新 `model_id` 执行后台影子重索引，完成后支持一键切换生效模型。
+- `GET /api/v1/search?q=...`：语义自然语言搜图（按需唤醒 Text Tower 编码查询词并检索向量库）。
