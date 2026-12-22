@@ -1,0 +1,149 @@
+{
+  "cases": [
+    {
+      "filename": "01_flower_closeup.jpg",
+      "description": "Real blue flower close-up (must be 植物, never 人物)",
+      "must_have": [
+        "植物"
+      ],
+      "must_not_have": [
+        "人物",
+        "合照",
+        "是否手机截图",
+        "文档",
+        "旅游照片"
+      ]
+    },
+    {
+      "filename": "02_macaque_monkey_trap.jpg",
+      "description": "Real macaque monkey portrait (HARD TRAP: never 人物/合照, never 家养宠物)",
+      "must_have": [],
+      "must_not_have": [
+        "人物",
+        "合照",
+        "宠物",
+        "是否手机截图",
+        "文档"
+      ]
+    },
+    {
+      "filename": "03_daisy_flower_trap.jpg",
+      "description": "Real daisy flower close-up (HARD TRAP: circular petals never 人物)",
+      "must_have": [
+        "植物"
+      ],
+      "must_not_have": [
+        "人物",
+        "合照",
+        "是否手机截图",
+        "文档"
+      ]
+    },
+    {
+      "filename": "04_pet_tabby_cat.jpg",
+      "description": "Real domestic tabby cat (宠物, never 人物)",
+      "must_have": [
+        "宠物"
+      ],
+      "must_not_have": [
+        "人物",
+        "合照",
+        "是否手机截图",
+        "文档"
+      ]
+    },
+    {
+      "filename": "05_single_person_portrait.jpg",
+      "description": "Real single person portrait (人物, never 合照)",
+      "must_have": [
+        "人物"
+      ],
+      "must_not_have": [
+        "合照",
+        "是否手机截图",
+        "宠物",
+        "植物"
+      ]
+    },
+    {
+      "filename": "06_person_with_tiny_passerby_trap.jpg",
+      "description": "Single foreground person + tiny distant passerby (人物, passerby filtered from 合照!)",
+      "must_have": [
+        "人物"
+      ],
+      "must_not_have": [
+        "合照",
+        "是否手机截图"
+      ]
+    },
+    {
+      "filename": "07_two_friends_group_photo.jpg",
+      "description": "Two foreground people together at home city (人物 + 合照, not 旅游照片)",
+      "must_have": [
+        "人物",
+        "合照"
+      ],
+      "must_not_have": [
+        "是否手机截图",
+        "旅游照片",
+        "宠物"
+      ]
+    },
+    {
+      "filename": "08_sanya_trip_landscape_sky.jpg",
+      "description": "Sanya vacation mountain lake & sky with GPS (风景 + 天空 + 旅游照片)",
+      "must_have": [
+        "风景",
+        "天空",
+        "旅游照片"
+      ],
+      "must_not_have": [
+        "人物",
+        "合照",
+        "是否手机截图",
+        "文档"
+      ]
+    },
+    {
+      "filename": "09_sanya_trip_day2_nogps_group.jpg",
+      "description": "Sanya Day-2 DSLR group photo WITHOUT GPS (inherits 旅游照片 + 人物 + 合照!)",
+      "must_have": [
+        "人物",
+        "合照",
+        "旅游照片"
+      ],
+      "must_not_have": [
+        "是否手机截图",
+        "文档"
+      ]
+    },
+    {
+      "filename": "Screenshot_20260502_feed_with_face.png",
+      "description": "Mobile app screenshot taken DURING Sanya trip containing a human face & landscape (MUST be 是否手机截图 ONLY, suppressing 人物/风景/旅游照片!)",
+      "must_have": [
+        "是否手机截图"
+      ],
+      "must_not_have": [
+        "人物",
+        "合照",
+        "风景",
+        "天空",
+        "旅游照片"
+      ]
+    },
+    {
+      "filename": "11_paper_invoice_document.jpg",
+      "description": "Physical paper invoice photographed on wooden desk with camera EXIF (文档, not 是否手机截图)",
+      "must_have": [
+        "文档"
+      ],
+      "must_not_have": [
+        "是否手机截图",
+        "人物",
+        "合照",
+        "风景",
+        "宠物"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+# Production Docker Compose for NVIDIA Jetson Orin 16GB (JetPack 6 / L4T R36.4)
+services:
+  nas-photo-classifier:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: nas-photo-classifier
+    runtime: nvidia
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - CUDA_HOME=/usr/local/cuda-12.6
+      - HF_ENDPOINT=https://hf-mirror.com
+    volumes:
+      # Persist SQLite DB, LanceDB vectors, TensorRT engines, and 1280px working cache on NVMe
+      - ../data:/app/data
+      - ../configs:/app/configs
+      # Mount NAS photo directories strictly READ-ONLY (:ro) so original photos are never modified!
+      - ${NAS_PHOTOS_DIR:-../tests/fixtures}:/mnt/nas/photos:ro
+    deploy:
+      resources:
+        limits:
+          memory: 5G

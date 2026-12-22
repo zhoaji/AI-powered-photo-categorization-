@@ -38,7 +38,7 @@ providers:
     fp16: true
     batch_size: 16
     max_seq_len: 64
-    # SigLIP 2 默认初始温度/偏置（若 ONNX 已内含或 config.json 含 logit_scale/logit_bias 自动读取）
+    zero_shot_bias_offset: 12.0   # 消除 SigLIP WebLI 32k 批大小负样本先验偏置 log(N_batch)
     unload_text_tower_after_cache: true
 
   siglip2_so400m_fp16:
@@ -56,6 +56,7 @@ providers:
     fp16: true
     batch_size: 8
     max_seq_len: 64
+    zero_shot_bias_offset: 12.0
     unload_text_tower_after_cache: true
 
   scrfd_10g_fp16:

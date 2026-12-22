@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import os
+import struct
 import sys
 from pathlib import Path
 
 import httpx
+import numpy as np
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -51,6 +55,70 @@ def _download_url_with_mirror(url: str, dest: Path) -> None:
                 tmp.unlink(missing_ok=True)
             print(f"  [retry] failed from {candidate}: {exc}")
     raise RuntimeError(f"Failed to download {url}: {last_err}")
+
+
+def fetch_safetensors_logit_calibration(hf_model_id: str, target_dir: Path) -> None:
+    """Fetch exact learned logit_scale & logit_bias scalars (~64KB HTTP Range read) from model.safetensors."""
+    cal_path = target_dir / "logit_calibration.json"
+    if cal_path.exists():
+        print(f"  [cached] {cal_path}")
+        return
+
+    endpoints = [os.environ.get("HF_ENDPOINT", "https://hf-mirror.com"), "https://huggingface.co"]
+    for ep in endpoints:
+        url = f"{ep.rstrip('/')}/{hf_model_id}/resolve/main/model.safetensors"
+        try:
+            with httpx.Client(follow_redirects=True, timeout=30.0) as client:
+                r0 = client.get(url, headers={"Range": "bytes=0-131071"})
+                if r0.status_code not in (200, 206):
+                    continue
+                buf = r0.content
+                header_len = struct.unpack("<Q", buf[:8])[0]
+                if 8 + header_len <= len(buf):
+                    header_bytes = buf[8 : 8 + header_len]
+                else:
+                    rh = client.get(url, headers={"Range": f"bytes=8-{8 + header_len - 1}"})
+                    rh.raise_for_status()
+                    header_bytes = rh.content
+                header = json.loads(header_bytes.decode("utf-8"))
+
+                scalars: dict[str, float] = {}
+                for tname in ("logit_scale", "logit_bias"):
+                    if tname not in header:
+                        raise KeyError(f"{tname} not in safetensors header")
+                    meta = header[tname]
+                    dtype = meta["dtype"]
+                    s_off, e_off = meta["data_offsets"]
+                    abs_s = 8 + header_len + int(s_off)
+                    abs_e = 8 + header_len + int(e_off) - 1
+                    rt = client.get(url, headers={"Range": f"bytes={abs_s}-{abs_e}"})
+                    rt.raise_for_status()
+                    raw = rt.content
+                    if dtype == "F32":
+                        val = float(struct.unpack("<f", raw[:4])[0])
+                    elif dtype == "F16":
+                        val = float(np.frombuffer(raw[:2], dtype="<f2")[0])
+                    elif dtype == "BF16":
+                        u16 = struct.unpack("<H", raw[:2])[0]
+                        val = float(struct.unpack("<f", struct.pack("<I", u16 << 16))[0])
+                    else:
+                        raise ValueError(f"Unsupported scalar dtype: {dtype}")
+                    scalars[tname] = val
+
+                cal = {
+                    "hf_model_id": hf_model_id,
+                    "raw_logit_scale": scalars["logit_scale"],
+                    "exp_logit_scale": math.exp(scalars["logit_scale"]),
+                    "logit_bias": scalars["logit_bias"],
+                }
+                cal_path.write_text(json.dumps(cal, indent=2), encoding="utf-8")
+                print(
+                    f"  [ok] calibrated SigLIP logits: exp(scale)={cal['exp_logit_scale']:.3f}, "
+                    f"bias={cal['logit_bias']:.3f}"
+                )
+                return
+        except Exception as exc:
+            print(f"  [note] Range calibration fetch from {ep}: {exc}")
 
 
 def download_siglip2(model_id: str, pcfg: dict, models_dir: Path) -> Path:
@@ -129,6 +197,9 @@ def download_siglip2(model_id: str, pcfg: dict, models_dir: Path) -> Path:
                 break
         if not downloaded:
             raise RuntimeError(f"Could not download ONNX file {candidates} from {repo_id}")
+
+    if pcfg.get("hf_model_id"):
+        fetch_safetensors_logit_calibration(pcfg["hf_model_id"], target_dir)
 
     return target_dir
 

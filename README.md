@@ -348,3 +348,41 @@ CREATE TABLE review_queue (
 - `POST /api/v1/admin/refuse`：不重跑图片推理，仅基于新 `taxonomy.yaml` 秒级重算全库 `Fusion Engine`。
 - `POST /api/v1/admin/reindex`：对新 `model_id` 执行后台影子重索引，完成后支持一键切换生效模型。
 - `GET /api/v1/search?q=...`：语义自然语言搜图（按需唤醒 Text Tower 编码查询词并检索向量库）。
+
+---
+
+## 9. 本机实测性能基线与快速启动指南
+
+### 9.1 Jetson Orin 16GB (TensorRT 10.3 FP16) 实测数据
+
+- **模型同驻后端**：`siglip2_base_fp16` (`tensorrt_fp16`) + `scrfd_10g_fp16` (`tensorrt_fp16`) + `ppocr_v4_det_fp16` (`tensorrt_fp16`) 共享**单 CUDA Context**
+- **视觉编码吞吐量**：**`61.7 张/秒`** (`16.21 ms/张`)
+- **人脸检测 + 门禁 1 延迟**：**`23.14 ms/张`**
+- **轻量文本布局检测延迟**：**`36.79 ms/张`**
+- **进程峰值主机内存 (RSS)**：**`0.82 GiB`**（启动预编译 Prompt 后自动卸载 565MB Text Tower）
+- **运行期剩余可用统一内存**：**`6.87 GiB / 15.29 GiB`**
+- **11 类真实难例回归测试（花/猕猴/宠物猫/单人+路人/合照/异地旅游+无GPS继承/带人脸截图抑制/桌面纸质发票）**：**`11 / 11 (100.0%)` 全通过**
+
+### 9.2 常用命令
+
+```bash
+# 1. 环境与 TensorRT 10.3 GPU 自检
+.venv/bin/python scripts/check_env.py
+
+# 2. 命令行直接扫描并分类 NAS 照片目录
+.venv/bin/python scripts/classify_cli.py scan "/path/to/your/nas/photos"
+
+# 3. 命令行按多标签查询或自然语言搜图
+.venv/bin/python scripts/classify_cli.py list --tags "旅游照片,合照" --match all
+.venv/bin/python scripts/classify_cli.py search "a tabby cat"
+
+# 4. 修改 configs/taxonomy.yaml 阈值或提示词后，零 GPU 秒级重算全库标签
+.venv/bin/python scripts/classify_cli.py refuse
+
+# 5. 启动解耦 REST API 服务（供任意前端对接）
+.venv/bin/python -m uvicorn src.api.main:app --host 0.0.0.0 --port 8080
+
+# 6. 无痛升级切换更大主干模型（如切换到 siglip2_so400m_fp16）
+.venv/bin/python scripts/download_models.py --models siglip2_so400m_fp16
+.venv/bin/python scripts/classify_cli.py reindex siglip2_so400m_fp16 --activate
+```
