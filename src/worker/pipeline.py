@@ -1,8 +1,10 @@
-"""Two-Pass NAS Photo Classification Pipeline, Instant Re-Fusion, and Shadow Model Re-Indexing."""
+"""Two-Pass NAS Photo Classification Pipeline, Person Identity Clustering, Instant Re-Fusion, and Shadow Model Re-Indexing."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -15,6 +17,7 @@ from src.core.calibration import LinearProbeCalibrator
 from src.core.config import AppConfig
 from src.core.db import PhotoDatabase
 from src.core.fusion import FusionEngine
+from src.core.person_cluster import SFaceIdentityExtractor
 from src.core.scanner import NASScanner
 from src.core.thumbnails import crop_upper_sky_region, expand_and_crop_face
 from src.core.trip_cluster import compute_homes_and_trips
@@ -22,10 +25,50 @@ from src.core.vector_store import VectorStore
 from src.providers.registry import ModelRegistry
 
 
+class PipelineEventBus:
+    """Thread-safe event broadcaster bridging synchronous GPU worker threads to async FastAPI SSE clients."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+
+    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        with self._lock:
+            self._subscribers.append((loop, q))
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        with self._lock:
+            self._subscribers = [(lp, sq) for lp, sq in self._subscribers if sq is not q]
+
+    def publish(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            subs = list(self._subscribers)
+        for loop, q in subs:
+            try:
+                loop.call_soon_threadsafe(self._push_nowait, q, event)
+            except RuntimeError:
+                continue
+
+    @staticmethod
+    def _push_nowait(q: asyncio.Queue[dict[str, Any]], event: dict[str, Any]) -> None:
+        if q.full():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(event)
+        except asyncio.QueueFull:
+            pass
+
+
 class PhotoPipeline:
     """
-    Orchestrates Pass 1 (dedup + EXIF + multi-home trip sessions) and
-    Pass 2 (shared-CUDA-context GPU inference + 3-gate anti-false-positive fusion).
+    Orchestrates Pass 1 (dedup + EXIF + Live Photo pairing + multi-home trip sessions) and
+    Pass 2 (shared-CUDA-context GPU inference + 3-gate anti-false-positive fusion + SFace person clustering).
     """
 
     def __init__(
@@ -42,6 +85,11 @@ class PhotoPipeline:
         self.scanner = NASScanner(cfg, db)
         self.calibrator = LinearProbeCalibrator(cfg.resolve_path(cfg.runtime["models_dir"]))
         self.fusion = FusionEngine(cfg, calibrator=self.calibrator)
+        self.person_extractor = SFaceIdentityExtractor(
+            models_dir=cfg.resolve_path(cfg.runtime["models_dir"]),
+            thumbs_dir=cfg.resolve_path(cfg.runtime["thumbs_dir"]),
+        )
+        self.events = PipelineEventBus()
 
     def _refresh_global_trips(self) -> dict[str, Any]:
         all_meta = self.db.list_all_photos_metadata()
@@ -56,12 +104,79 @@ class PhotoPipeline:
             "trip_photos_assigned": len(cluster_res["photo_to_trip"]),
         }
 
+    def _sync_person_clusters_for_photo(
+        self,
+        *,
+        pid: str,
+        work_img: Image.Image | None,
+        work_path: str | None,
+        gate1_passed: list[dict[str, Any]],
+        gate2_reports: list[dict[str, Any]],
+        active_tag_names: set[str],
+        force_reextract: bool = False,
+    ) -> int:
+        """
+        Cluster ONLY Gate-2-verified real human faces in genuine life photos ('人物' active).
+        Automatically prevents flowers, monkeys, statues, and phone-screenshot faces from entering person albums!
+        """
+        if "人物" not in active_tag_names:
+            self.db.clear_photo_faces(pid)
+            return 0
+
+        accepted_bboxes = {
+            json.dumps([round(float(v), 1) for v in r["bbox_xyxy"]])
+            for r in gate2_reports
+            if r.get("decision") == "accept"
+        }
+        accepted_cands = [
+            c
+            for c in gate1_passed
+            if json.dumps([round(float(v), 1) for v in c["bbox_xyxy"]]) in accepted_bboxes
+        ]
+        if not accepted_cands:
+            self.db.clear_photo_faces(pid)
+            return 0
+
+        sface_mid = "sface_2021dec"
+        cached_faces: list[dict[str, Any]] | None = None
+        if not force_reextract and self.db.has_signal(pid, "sface_identities", sface_mid):
+            sig = self.db.get_signals_for_photo(pid, {"sface_identities": sface_mid}).get("sface_identities")
+            if sig:
+                faces_list = sig["payload"].get("faces", [])
+                if len(faces_list) == len(accepted_cands) and all(
+                    Path(f.get("avatar_path", "")).is_file() for f in faces_list
+                ):
+                    cached_faces = faces_list
+
+        if cached_faces is None:
+            img_obj = work_img
+            opened_here = False
+            if img_obj is None and work_path and Path(work_path).is_file():
+                img_obj = Image.open(work_path).convert("RGB")
+                opened_here = True
+            try:
+                if img_obj is not None:
+                    cached_faces = self.person_extractor.extract_verified_faces(
+                        pid, img_obj, accepted_cands
+                    )
+                    self.db.save_signal(
+                        pid, "sface_identities", sface_mid, {"faces": cached_faces}
+                    )
+                else:
+                    cached_faces = []
+            finally:
+                if opened_here and img_obj is not None:
+                    img_obj.close()
+
+        return self.db.assign_photo_faces_and_cluster(pid, cached_faces)
+
     def infer_single_photo(
         self,
         photo_row: dict[str, Any],
         *,
         embedding_model_id: str | None = None,
         apply_tags_to_active: bool = True,
+        force_recompute: bool = False,
     ) -> dict[str, Any]:
         """Run GPU signals extraction (reusing already-computed signals) and optionally apply fused tags."""
         pid = photo_row["photo_id"]
@@ -85,7 +200,7 @@ class PhotoPipeline:
             work_img = raw_work.convert("RGB")
 
         # 1. Face Gate 1 detection (reused across embedding model upgrades!)
-        if not self.db.has_signal(pid, "face_gate1", face_id):
+        if force_recompute or not self.db.has_signal(pid, "face_gate1", face_id):
             face_sig = face_prov.detect(work_img, gate1_cfg)
             face_payload = face_sig.to_dict()
             self.db.save_signal(pid, "face_gate1", face_id, face_payload)
@@ -93,19 +208,24 @@ class PhotoPipeline:
             face_payload = self.db.get_signals_for_photo(pid, {"face_gate1": face_id})["face_gate1"]["payload"]
 
         # 2. Text layout detection (reused across embedding model upgrades!)
-        if not self.db.has_signal(pid, "text_det", text_id):
-            # For ultra-long images, detect text layout on the upper/mid readable slice rather than squashed height
+        if force_recompute or not self.db.has_signal(pid, "text_det", text_id):
             ocr_target_img = work_img
-            if photo_row.get("is_long_image") and photo_row.get("upper_img_path") and Path(photo_row["upper_img_path"]).exists():
+            if (
+                photo_row.get("is_long_image")
+                and photo_row.get("upper_img_path")
+                and Path(photo_row["upper_img_path"]).exists()
+            ):
                 with Image.open(photo_row["upper_img_path"]) as u_img:
                     ocr_target_img = u_img.convert("RGB")
             text_sig = text_prov.detect_layout(ocr_target_img)
             self.db.save_signal(pid, "text_det", text_id, text_sig.to_dict())
 
         # 3. Batched Vision Embedding pass: [full_img, sky_upper_crop, (upper_slice, mid_slice), *gate1_face_crops]
-        global_vec = self.vectors.get_embedding(emb_id, pid)
+        gate1_passed = [c for c in face_payload.get("candidates", []) if c.get("passed_gate1")]
+        global_vec = None if force_recompute else self.vectors.get_embedding(emb_id, pid)
         need_emb = (
-            global_vec is None
+            force_recompute
+            or global_vec is None
             or not self.db.has_signal(pid, "region_embeddings", emb_id)
             or not self.db.has_signal(pid, "face_crop_embeddings", emb_id)
         )
@@ -125,7 +245,6 @@ class PhotoPipeline:
                 with Image.open(photo_row["mid_img_path"]) as mi:
                     batch_imgs.append(mi.convert("RGB"))
 
-            gate1_passed = [c for c in face_payload.get("candidates", []) if c.get("passed_gate1")]
             for cand in gate1_passed:
                 batch_imgs.append(
                     expand_and_crop_face(work_img, cand["bbox_xyxy"], expand_ratio=expand_ratio)
@@ -185,13 +304,37 @@ class PhotoPipeline:
         applied = self.db.apply_fused_tags(
             pid, decision.predicted_tags, schema_version=self.cfg.schema_version
         )
+        active_tag_names = {t["tag"] for t in applied}
+        face_count = self._sync_person_clusters_for_photo(
+            pid=pid,
+            work_img=work_img,
+            work_path=work_path,
+            gate1_passed=gate1_passed,
+            gate2_reports=decision.gate2_face_reports,
+            active_tag_names=active_tag_names,
+            force_reextract=force_recompute,
+        )
+
         for bbox in decision.ambiguous_crops_for_vlm:
             self.db.enqueue_review(pid, "face_crop_ambiguous", bbox)
         self.db.mark_photo_status(pid, "indexed")
 
+        tag_list = [t["tag"] for t in applied]
+        self.events.publish(
+            {
+                "type": "photo_updated",
+                "photo_id": pid,
+                "status": "indexed",
+                "tags": applied,
+                "tag_names": tag_list,
+                "face_count": face_count,
+            }
+        )
+
         return {
             "photo_id": pid,
-            "tags": [t["tag"] for t in applied],
+            "tags": tag_list,
+            "face_count": face_count,
             "gate2_reports": decision.gate2_face_reports,
             "suppressed": decision.suppressed_tags,
         }
@@ -206,11 +349,18 @@ class PhotoPipeline:
 
         t0 = time.perf_counter()
         try:
-            # Pass 1: File discovery, blake3 dedup, EXIF, 1280px cache + Global Multi-Home Trip Clustering
+            self.events.publish({"type": "job_progress", "job_id": jid, "stage": "pass1_scan", "processed": 0, "total": 0})
             scan_sum = self.scanner.scan_pass1(target_dir)
             trip_sum = self._refresh_global_trips()
+            self.events.publish(
+                {
+                    "type": "scan_pass1_done",
+                    "job_id": jid,
+                    "discovered": scan_sum.discovered_files,
+                    "newly_queued": scan_sum.newly_queued_for_gpu,
+                }
+            )
 
-            # Pass 2: GPU Inference & Fusion on pending or active-model-missing photos
             all_photos = self.db.list_all_photos_metadata()
             emb_id = self.cfg.active_models["embedding"]
             to_process = [
@@ -224,6 +374,15 @@ class PhotoPipeline:
             ]
 
             self.db.update_job(jid, total_items=len(to_process), processed_items=0)
+            self.events.publish(
+                {
+                    "type": "job_progress",
+                    "job_id": jid,
+                    "stage": "pass2_gpu",
+                    "processed": 0,
+                    "total": len(to_process),
+                }
+            )
             processed = 0
             infer_errors = 0
 
@@ -234,10 +393,18 @@ class PhotoPipeline:
                     infer_errors += 1
                     self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
                 processed += 1
-                if processed % 10 == 0 or processed == len(to_process):
+                if processed % 3 == 0 or processed == len(to_process):
                     self.db.update_job(jid, processed_items=processed)
+                    self.events.publish(
+                        {
+                            "type": "job_progress",
+                            "job_id": jid,
+                            "stage": "pass2_gpu",
+                            "processed": processed,
+                            "total": len(to_process),
+                        }
+                    )
 
-            # Also re-fuse already-indexed photos whose trip_id might have updated in Pass 1!
             already_done = [
                 p
                 for p in all_photos
@@ -246,7 +413,6 @@ class PhotoPipeline:
             if already_done:
                 self._refuse_photo_rows(already_done, emb_id)
 
-            # Drain Gate 3 VLM review queue if enabled
             vlm_sum = self.drain_vlm_review_queue()
 
             elapsed = round(time.perf_counter() - t0, 2)
@@ -258,6 +424,7 @@ class PhotoPipeline:
                     "unchanged_skipped": scan_sum.unchanged_skipped,
                     "dedup_reused_0_gpu": scan_sum.dedup_reused_without_gpu,
                     "newly_queued": scan_sum.newly_queued_for_gpu,
+                    "live_paired": scan_sum.live_paired,
                     "decode_errors": scan_sum.errors,
                     "missing_reconcile": scan_sum.missing_reconcile,
                 },
@@ -267,9 +434,93 @@ class PhotoPipeline:
                 "gate3_vlm": vlm_sum,
             }
             self.db.update_job(jid, status="completed", detail=summary)
+            self.events.publish({"type": "job_completed", "job_id": jid, "summary": summary})
             return summary
         except Exception as exc:
             self.db.update_job(jid, status="failed", detail={"error": str(exc)})
+            self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
+            raise
+
+    def reanalyze_photos(
+        self,
+        *,
+        photo_ids: list[str] | None = None,
+        folder_id: int | None = None,
+        all_photos: bool = False,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Force re-inference on selected photos, folder, or entire library while preserving manual tag locks."""
+        jid = job_id or f"reanalyze_{uuid.uuid4().hex[:10]}"
+        if job_id is None:
+            self.db.create_job(jid, "reanalyze")
+
+        t0 = time.perf_counter()
+        try:
+            all_meta = [p for p in self.db.list_all_photos_metadata() if p["status"] != "error"]
+            targets: list[dict[str, Any]] = []
+
+            if photo_ids:
+                target_set = set(photo_ids)
+                targets = [p for p in all_meta if p["photo_id"] in target_set]
+            elif folder_id:
+                folder = self.db.get_folder(folder_id)
+                if folder:
+                    prefix = folder["path"].rstrip("/")
+                    for p in all_meta:
+                        full_p = self.db.get_photo(p["photo_id"])
+                        if full_p and any(
+                            not f["is_missing"]
+                            and (f["file_path"] == prefix or f["file_path"].startswith(f"{prefix}/"))
+                            for f in full_p["files"]
+                        ):
+                            targets.append(p)
+            elif all_photos:
+                targets = all_meta
+
+            self.db.update_job(jid, total_items=len(targets), processed_items=0)
+            self.events.publish(
+                {
+                    "type": "job_progress",
+                    "job_id": jid,
+                    "stage": "reanalyze_gpu",
+                    "processed": 0,
+                    "total": len(targets),
+                }
+            )
+
+            processed = 0
+            errors = 0
+            for p_row in targets:
+                try:
+                    self.infer_single_photo(p_row, force_recompute=True)
+                except Exception as exc:
+                    errors += 1
+                    self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
+                processed += 1
+                if processed % 3 == 0 or processed == len(targets):
+                    self.db.update_job(jid, processed_items=processed)
+                    self.events.publish(
+                        {
+                            "type": "job_progress",
+                            "job_id": jid,
+                            "stage": "reanalyze_gpu",
+                            "processed": processed,
+                            "total": len(targets),
+                        }
+                    )
+
+            res = {
+                "job_id": jid,
+                "reanalyzed": processed,
+                "errors": errors,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            self.db.update_job(jid, status="completed", detail=res)
+            self.events.publish({"type": "job_completed", "job_id": jid, "summary": res})
+            return res
+        except Exception as exc:
+            self.db.update_job(jid, status="failed", detail={"error": str(exc)})
+            self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
             raise
 
     def _refuse_photo_rows(
@@ -301,8 +552,19 @@ class PhotoPipeline:
                 signals=signals,
                 emb_prov=emb_prov,
             )
-            self.db.apply_fused_tags(
+            applied = self.db.apply_fused_tags(
                 pid, decision.predicted_tags, schema_version=self.cfg.schema_version
+            )
+            face_cands = signals.get("face_gate1", {}).get("payload", {}).get("candidates", [])
+            gate1_passed = [c for c in face_cands if c.get("passed_gate1")]
+            self._sync_person_clusters_for_photo(
+                pid=pid,
+                work_img=None,
+                work_path=p_row.get("work_img_path"),
+                gate1_passed=gate1_passed,
+                gate2_reports=decision.gate2_face_reports,
+                active_tag_names={t["tag"] for t in applied},
+                force_reextract=False,
             )
             count += 1
         return count
@@ -317,13 +579,15 @@ class PhotoPipeline:
         emb_id = embedding_model_id or self.cfg.active_models["embedding"]
         rows = [p for p in self.db.list_all_photos_metadata() if p["status"] == "indexed"]
         updated = self._refuse_photo_rows(rows, emb_id)
-        return {
+        res = {
             "status": "ok",
             "embedding_model_id": emb_id,
             "schema_version": self.cfg.schema_version,
             "refused_photos": updated,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
         }
+        self.events.publish({"type": "refuse_completed", "summary": res})
+        return res
 
     def shadow_reindex(
         self,
@@ -340,33 +604,57 @@ class PhotoPipeline:
             self.db.create_job(jid, "reindex", model_id=target_embedding_model_id)
 
         t0 = time.perf_counter()
-        rows = [p for p in self.db.list_all_photos_metadata() if p["status"] == "indexed"]
-        self.db.update_job(jid, total_items=len(rows), processed_items=0)
-
-        done = 0
-        for p_row in rows:
-            self.infer_single_photo(
-                p_row,
-                embedding_model_id=target_embedding_model_id,
-                apply_tags_to_active=False,
+        try:
+            rows = [p for p in self.db.list_all_photos_metadata() if p["status"] == "indexed"]
+            self.db.update_job(jid, total_items=len(rows), processed_items=0)
+            self.events.publish(
+                {
+                    "type": "job_progress",
+                    "job_id": jid,
+                    "stage": f"reindex_{target_embedding_model_id}",
+                    "processed": 0,
+                    "total": len(rows),
+                }
             )
-            done += 1
-            if done % 10 == 0 or done == len(rows):
-                self.db.update_job(jid, processed_items=done)
 
-        if activate_on_complete:
-            self.cfg.models["active_models"]["embedding"] = target_embedding_model_id
-            self._refuse_photo_rows(rows, target_embedding_model_id)
+            done = 0
+            for p_row in rows:
+                self.infer_single_photo(
+                    p_row,
+                    embedding_model_id=target_embedding_model_id,
+                    apply_tags_to_active=False,
+                )
+                done += 1
+                if done % 5 == 0 or done == len(rows):
+                    self.db.update_job(jid, processed_items=done)
+                    self.events.publish(
+                        {
+                            "type": "job_progress",
+                            "job_id": jid,
+                            "stage": f"reindex_{target_embedding_model_id}",
+                            "processed": done,
+                            "total": len(rows),
+                        }
+                    )
 
-        res = {
-            "job_id": jid,
-            "target_embedding_model_id": target_embedding_model_id,
-            "shadow_indexed_photos": done,
-            "activated": activate_on_complete,
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
-        self.db.update_job(jid, status="completed", detail=res)
-        return res
+            if activate_on_complete:
+                self.cfg.models["active_models"]["embedding"] = target_embedding_model_id
+                self._refuse_photo_rows(rows, target_embedding_model_id)
+
+            res = {
+                "job_id": jid,
+                "target_embedding_model_id": target_embedding_model_id,
+                "shadow_indexed_photos": done,
+                "activated": activate_on_complete,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            self.db.update_job(jid, status="completed", detail=res)
+            self.events.publish({"type": "job_completed", "job_id": jid, "summary": res})
+            return res
+        except Exception as exc:
+            self.db.update_job(jid, status="failed", detail={"error": str(exc)})
+            self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
+            raise
 
     def drain_vlm_review_queue(self, limit: int = 100) -> dict[str, Any]:
         """Gate 3: Lazy-load VLM only when enabled & ambiguous queue non-empty, then immediately unload."""

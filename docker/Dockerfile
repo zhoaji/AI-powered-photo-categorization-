@@ -22,6 +22,7 @@ RUN pip3 install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple \
 COPY configs ./configs
 COPY src ./src
 COPY scripts ./scripts
+COPY web ./web
 
 EXPOSE 8080
 CMD ["python3", "-m", "uvicorn", "src.api.main:app", "--host", "0.0.0.0", "--port", "8080"]

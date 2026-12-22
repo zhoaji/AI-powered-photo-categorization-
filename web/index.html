@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NAS Photo Studio · 高精度多标签分类与语义检索工作台</title>
+  <link rel="stylesheet" href="/css/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 左侧导航栏 -->
+    <aside class="sidebar" id="sidebar">
+      <div class="brand-header">
+        <div class="brand-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="3" width="18" height="18" rx="4" />
+            <circle cx="8.5" cy="8.5" r="1.8" />
+            <path d="M21 15l-5-5L5 21" />
+          </svg>
+        </div>
+        <div class="brand-titles">
+          <h1>NAS Photo Studio</h1>
+          <span>三道门禁 · 多标签与语义相册</span>
+        </div>
+      </div>
+
+      <div class="sidebar-scroll">
+        <!-- 图库总览 -->
+        <section class="nav-section">
+          <div class="nav-section-title">图库总览</div>
+          <button class="nav-item active" data-nav="all" id="nav-all">
+            <span class="nav-icon">🖼️</span>
+            <span class="nav-label">全部照片</span>
+            <span class="nav-badge" id="count-all">0</span>
+          </button>
+          <button class="nav-item" data-nav="live" id="nav-live">
+            <span class="nav-icon live-dot-icon">◎</span>
+            <span class="nav-label">实况照片 (Live)</span>
+            <span class="nav-badge" id="count-live">0</span>
+          </button>
+          <button class="nav-item" data-nav="heic" id="nav-heic">
+            <span class="nav-icon">🍎</span>
+            <span class="nav-label">苹果 HEIC 照片</span>
+            <span class="nav-badge" id="count-heic">0</span>
+          </button>
+          <button class="nav-item" data-nav="raw" id="nav-raw">
+            <span class="nav-icon">📷</span>
+            <span class="nav-label">相机专业 RAW</span>
+            <span class="nav-badge" id="count-raw">0</span>
+          </button>
+          <button class="nav-item" data-nav="untagged" id="nav-untagged">
+            <span class="nav-icon">🏷️</span>
+            <span class="nav-label">未命中分类</span>
+            <span class="nav-badge" id="count-untagged">0</span>
+          </button>
+          <button class="nav-item nav-trash" data-nav="trash" id="nav-trash">
+            <span class="nav-icon">🗑️</span>
+            <span class="nav-label">安全回收站</span>
+            <span class="nav-badge" id="count-trash">0</span>
+          </button>
+        </section>
+
+        <!-- 9 大高精度多标签分类 (动态读取 taxonomy.yaml) -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">智能多标签分类</span>
+            <div class="section-actions">
+              <button class="mini-link-btn" id="btn-toggle-multi-tag" title="开启后可勾选多个分类标签组合筛选（如：旅游照片 + 合照）">组合筛选</button>
+              <button class="mini-link-btn hidden" id="btn-toggle-tag-match" title="切换多标签交集(AND)或并集(OR)">交集</button>
+            </div>
+          </div>
+          <div id="tag-hint-bar" class="person-hint-bar hidden"></div>
+          <div id="category-nav-list" class="nav-list"></div>
+        </section>
+
+        <!-- 人物聚类相册 (仅门禁 1+2 验证通过的真实生活人物，零花/猴/截图污染) -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">不同人物分类</span>
+            <div class="section-actions">
+              <button class="mini-link-btn" id="btn-toggle-multi-person" title="勾选多个人物，检索他们共同出现的合照">同框筛选</button>
+              <button class="mini-link-btn" id="btn-merge-persons" title="将同一个人的多个头像合并">合并</button>
+            </div>
+          </div>
+          <div id="person-hint-bar" class="person-hint-bar hidden"></div>
+          <div id="persons-grid" class="persons-grid">
+            <div class="empty-mini">分析人物照片后自动生成头像墙</div>
+          </div>
+        </section>
+
+        <!-- 多文件夹源管理 -->
+        <section class="nav-section">
+          <div class="nav-section-header">
+            <span class="nav-section-title">NAS / 本地目录</span>
+            <button class="add-folder-pill" id="btn-open-add-folder">+ 添加目录</button>
+          </div>
+          <div id="folders-list" class="folders-list">
+            <div class="empty-mini">尚未挂载照片目录</div>
+          </div>
+        </section>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="theme-btn" id="btn-toggle-theme" title="切换深色/浅色主题">
+          <span id="theme-icon">🌙</span> 切换外观
+        </button>
+        <span class="storage-summary" id="storage-summary">0 MB</span>
+      </div>
+    </aside>
+
+    <!-- 主内容工作区 -->
+    <main class="workspace">
+      <!-- 顶部搜索、模型控制与工具栏 -->
+      <header class="topbar">
+        <div class="search-cluster">
+          <div class="search-mode-switch" title="切换数据库关键词检索 或 SigLIP 2 自然语言语义搜图">
+            <button class="mode-pill active" id="btn-mode-keyword" data-mode="keyword">🗂️ 关键词</button>
+            <button class="mode-pill" id="btn-mode-semantic" data-mode="semantic">🧠 AI 语义</button>
+          </div>
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="7" />
+              <path d="M21 21l-4.35-4.35" />
+            </svg>
+            <input
+              type="text"
+              id="search-input"
+              placeholder="数据库检索：输入标签、人物名、相机型号、文件夹、日期 (支持多词空格组合)..."
+              autocomplete="off"
+            />
+            <button class="icon-clear hidden" id="btn-clear-search" title="清空搜索">✕</button>
+          </div>
+          <button class="filter-toggle-btn" id="btn-toggle-filters" title="展开高级数据库多维筛选">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
+              <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+            </svg>
+            <span>高级筛选</span>
+            <span class="filter-dot hidden" id="active-filter-dot"></span>
+          </button>
+        </div>
+
+        <div class="topbar-right">
+          <!-- 缩略图尺寸滑块 -->
+          <div class="zoom-control" title="调节照片网格大小">
+            <span class="zoom-label">⊞</span>
+            <input type="range" id="grid-size-slider" min="130" max="310" value="200" />
+          </div>
+
+          <!-- 排序选择 -->
+          <select id="sort-select" class="compact-select" title="照片排序方式">
+            <option value="taken_desc">拍摄时间 · 最新</option>
+            <option value="taken_asc">拍摄时间 · 最早</option>
+            <option value="added_desc">最近处理优先</option>
+            <option value="size_desc">文件体积最大</option>
+            <option value="name_asc">文件名 A → Z</option>
+          </select>
+
+          <!-- Jetson 单 CUDA Context TensorRT 引擎与内存水位状态胶囊 -->
+          <div class="model-capsule" id="model-capsule">
+            <span class="status-dot ready" id="model-dot"></span>
+            <div class="capsule-info">
+              <div class="capsule-title" id="model-status-text">检测推理引擎...</div>
+              <div class="capsule-sub" id="queue-status-text">读取统一内存与索引状态...</div>
+            </div>
+            <div class="capsule-actions">
+              <button class="capsule-btn" id="btn-instant-refuse" title="修改 taxonomy.yaml 规则后，0 GPU 消耗秒级重算全库融合标签">⚡ 秒级重融合</button>
+              <button class="capsule-btn capsule-reanalyze" id="btn-reanalyze-menu" title="重新扫描、重新推理或无感热切换底层视觉模型">运维与模型</button>
+            </div>
+          </div>
+        </div>
+      </header>
+
+      <!-- 后台扫描/推理实时进度条 -->
+      <div class="ai-progress-track hidden" id="ai-progress-track">
+        <div class="ai-progress-fill" id="ai-progress-fill"></div>
+      </div>
+
+      <!-- 展开式高级数据库多维检索面板 -->
+      <section class="advanced-filter-panel hidden" id="advanced-filter-panel">
+        <div class="filter-grid">
+          <div class="filter-field">
+            <label>格式类型</label>
+            <select id="filter-format">
+              <option value="">全部格式</option>
+              <option value="live">Apple Live 实况照片</option>
+              <option value="heic">Apple HEIC / HEIF</option>
+              <option value="raw">相机专业 RAW</option>
+              <option value="standard">标准 JPG / PNG / WebP</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>构图方向</label>
+            <select id="filter-orientation">
+              <option value="">全部构图</option>
+              <option value="landscape">横构图 (宽 &gt; 高)</option>
+              <option value="portrait">竖构图 (高 &gt; 宽)</option>
+              <option value="square">正方形构图</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>AI 索引状态</label>
+            <select id="filter-ai-status">
+              <option value="">全部状态</option>
+              <option value="done">已完成分类索引</option>
+              <option value="pending">待推理 / 队列中</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>真实人物数下限</label>
+            <select id="filter-min-faces">
+              <option value="0">不限人数</option>
+              <option value="1">至少 1 人</option>
+              <option value="2">多人同框 (≥2人)</option>
+              <option value="3">三人及以上 (≥3人)</option>
+            </select>
+          </div>
+          <div class="filter-field">
+            <label>起始拍摄日期</label>
+            <input type="date" id="filter-date-from" />
+          </div>
+          <div class="filter-field">
+            <label>截止拍摄日期</label>
+            <input type="date" id="filter-date-to" />
+          </div>
+        </div>
+
+        <div class="facets-row hidden" id="facets-trips-row">
+          <span class="facet-title">识别到的旅游行程会话：</span>
+          <div class="facet-pills" id="facet-trips"></div>
+        </div>
+
+        <div class="facets-row hidden" id="facets-cameras-row">
+          <span class="facet-title">相机/手机设备：</span>
+          <div class="facet-pills" id="facet-cameras"></div>
+        </div>
+
+        <div class="facets-row hidden" id="facets-tags-row">
+          <span class="facet-title">业务分类标签快捷组合：</span>
+          <div class="facet-pills" id="facet-tags"></div>
+        </div>
+
+        <div class="filter-footer">
+          <span class="filter-tip">提示：切换到「🧠 AI 语义」可直接输入自然语言搜图（如 "a tabby cat"、"sunset over mountain lake"、"paper invoice"）</span>
+          <button class="secondary-btn" id="btn-reset-filters">重置全部检索条件</button>
+        </div>
+      </section>
+
+      <!-- 当前视图标题与快捷选择工具条 -->
+      <div class="view-subheader">
+        <div class="view-title-group">
+          <h2 id="current-view-title">全部照片</h2>
+          <span class="view-count-pill" id="current-view-subtitle">共 0 张</span>
+          <div id="active-chips" class="active-chips"></div>
+        </div>
+        <div class="view-actions">
+          <button class="ghost-btn" id="btn-select-all">全选当前视图</button>
+          <button class="ghost-btn hidden" id="btn-empty-trash">清空回收站记录</button>
+        </div>
+      </div>
+
+      <!-- 60fps 虚拟滚动照片容器（支持鼠标拖拽框选） -->
+      <div class="gallery-viewport" id="gallery-viewport">
+        <div class="virtual-canvas" id="virtual-canvas"></div>
+        <div class="marquee-box hidden" id="marquee-box"></div>
+
+        <!-- 空状态引导 -->
+        <div class="empty-state hidden" id="empty-state">
+          <div class="empty-illustration">📸</div>
+          <h3 id="empty-title">开始构建你的本地高精度智能相册</h3>
+          <p id="empty-desc">
+            支持挂载 NAS 只读照片目录或本地相册文件夹，原生兼容 JPG、PNG、苹果 HEIC、相机 RAW 与 Apple Live 实况照片。<br />
+            基于 blake3 内容哈希去重与三道防误判门禁（0 花朵/猴子/截图污染人物），重命名目录零重复 GPU 推理。
+          </p>
+          <button class="primary-btn" id="btn-empty-add-folder">+ 添加照片文件夹</button>
+        </div>
+      </div>
+
+      <!-- 底部悬浮毛玻璃批量多选操作栏 -->
+      <div class="selection-dock hidden" id="selection-dock">
+        <div class="dock-left">
+          <span class="dock-badge" id="selected-count-badge">已选 0 张</span>
+          <span class="dock-size" id="selected-size-text">0 MB</span>
+        </div>
+        <div class="dock-actions" id="dock-normal-actions">
+          <select id="batch-add-tag-select" class="dock-select" title="为选中照片批量添加并永久锁定正向标签 (active)">
+            <option value="">+ 批量添加锁定标签...</option>
+          </select>
+          <select id="batch-reject-tag-select" class="dock-select" title="为选中照片批量剔除并永久屏蔽误判标签 (rejected)">
+            <option value="">🚫 批量永久排除误标...</option>
+          </select>
+          <button class="dock-btn" id="btn-batch-reanalyze" title="重新提取选中照片的视觉与人脸特征">
+            🔄 重新推理选中
+          </button>
+          <button class="dock-btn dock-danger" id="btn-batch-trash" title="移入图库安全回收站（不修改 NAS 原图文件）">
+            🗑️ 移入回收站
+          </button>
+        </div>
+        <div class="dock-actions hidden" id="dock-trash-actions">
+          <button class="dock-btn dock-restore" id="btn-batch-restore">
+            ↩️ 还原至图库
+          </button>
+          <button class="dock-btn dock-danger" id="btn-batch-purge" title="从图库索引中移除（NAS 原图保持安全只读不删除）">
+            📤 从图库移除记录
+          </button>
+        </div>
+        <button class="dock-close" id="btn-clear-selection" title="取消多选 (Esc)">取消选择 ✕</button>
+      </div>
+    </main>
+  </div>
+
+  <!-- 全屏沉浸式高清大图 & Live Photo 查看器 (Lightbox) -->
+  <div class="lightbox hidden" id="lightbox">
+    <div class="lightbox-main">
+      <div class="lightbox-topbar">
+        <div class="lb-title-wrap">
+          <span class="lb-filename" id="lb-filename">IMG_0001.JPG</span>
+          <span class="lb-badge hidden" id="lb-format-badge">JPG</span>
+          <button class="lb-live-btn hidden" id="lb-live-btn" title="点击或按空格键播放 Apple Live 实况动态视频">
+            <span class="live-ring">◎</span> LIVE 实况播放
+          </button>
+        </div>
+        <div class="lb-toolbar">
+          <button class="lb-icon-btn" id="lb-zoom-out" title="缩小">－</button>
+          <span class="lb-zoom-text" id="lb-zoom-text">100%</span>
+          <button class="lb-icon-btn" id="lb-zoom-in" title="放大">＋</button>
+          <button class="lb-icon-btn" id="lb-zoom-reset" title="适应窗口">适应</button>
+          <button class="lb-icon-btn" id="lb-reanalyze-one" title="重新对此照片执行 GPU 特征提取与融合">🔄</button>
+          <button class="lb-icon-btn lb-trash-btn" id="lb-delete-one" title="移入安全回收站 (Delete)">🗑️</button>
+          <button class="lb-icon-btn active" id="lb-toggle-info" title="展开/收起多标签人工纠偏与 AI 判据详情">ⓘ</button>
+          <button class="lb-icon-btn lb-close-btn" id="lb-close" title="关闭查看器 (Esc)">✕</button>
+        </div>
+      </div>
+
+      <div class="lightbox-stage" id="lightbox-stage">
+        <button class="lb-nav lb-prev" id="lb-prev" title="上一张 (←)">‹</button>
+        <div class="lb-media-wrap" id="lb-media-wrap">
+          <img id="lb-image" alt="高清预览" draggable="false" />
+          <video id="lb-live-video" class="hidden" playsinline preload="metadata"></video>
+        </div>
+        <button class="lb-nav lb-next" id="lb-next" title="下一张 (→)">›</button>
+      </div>
+    </div>
+
+    <!-- 右侧 多标签纠偏、三道门禁判据、人物与 EXIF 面板 -->
+    <aside class="lightbox-inspector" id="lightbox-inspector">
+      <div class="inspector-section">
+        <h4>多标签分类与人工正/负向锁定</h4>
+        <div class="inspector-block">
+          <span class="insp-label">当前生效标签 (点击标签筛选，点 ✕ 永久剔除误标)</span>
+          <div class="insp-tags" id="lb-tags"></div>
+        </div>
+
+        <div class="inspector-row" style="margin-top: 10px;">
+          <select id="lb-add-tag-select" class="compact-select" style="flex: 1;">
+            <option value="">+ 手动补充并锁定标签...</option>
+          </select>
+        </div>
+
+        <div class="inspector-block hidden" id="lb-rejected-block">
+          <span class="insp-label">已永久屏蔽的误判标签 (重算/换模型均不复发)</span>
+          <div class="insp-tags" id="lb-rejected-tags"></div>
+        </div>
+
+        <div class="inspector-block">
+          <span class="insp-label">AI 门禁与融合判据 (Evidence)</span>
+          <div class="evidence-box" id="lb-evidence">暂无判据</div>
+        </div>
+      </div>
+
+      <div class="inspector-section">
+        <h4>识别到的真实人物</h4>
+        <div class="insp-persons" id="lb-persons">
+          <span class="empty-mini">未检测到清晰生活正脸</span>
+        </div>
+      </div>
+
+      <div class="inspector-section">
+        <h4>拍摄参数、行程与 NAS 路径</h4>
+        <dl class="exif-list" id="lb-exif-list"></dl>
+      </div>
+    </aside>
+  </div>
+
+  <!-- 添加文件夹 & 本地/NAS 目录可视化选择器弹窗 -->
+  <div class="modal-backdrop hidden" id="folder-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>添加 NAS / 本地照片文件夹</h3>
+        <button class="icon-btn" id="btn-close-folder-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          自动递归扫描并跳过群晖 <code>@eaDir</code> / <code>#recycle</code> 垃圾目录，自动配对 Apple Live Photo，相同内容哈希跨目录零重复 GPU 推理，全程只读不修改原图。
+        </p>
+        <div class="path-input-row">
+          <input type="text" id="folder-path-input" placeholder="/mnt/nas/photos 或任意本地照片目录路径" />
+          <button class="primary-btn" id="btn-confirm-add-folder">导入并扫描</button>
+        </div>
+
+        <div class="fs-shortcuts" id="fs-shortcuts"></div>
+
+        <div class="fs-browser">
+          <div class="fs-browser-bar">
+            <button class="ghost-btn" id="btn-fs-up">⬆ 上一级</button>
+            <span class="fs-current-path" id="fs-current-path">/home/nvidia</span>
+            <span class="fs-img-hint" id="fs-img-hint"></span>
+          </div>
+          <div class="fs-dir-list" id="fs-dir-list"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 运维、重新识别与底层模型无感热切换弹窗 -->
+  <div class="modal-backdrop hidden" id="reanalyze-modal">
+    <div class="modal-card modal-compact">
+      <div class="modal-header">
+        <h3>推理运维与模型无感热切换</h3>
+        <button class="icon-btn" id="btn-close-reanalyze-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          所有人工锁定标签（正向添加与负向误标排除）在<strong>规则重融合、重新推理和切换新模型</strong>时均 100% 永久保留。
+        </p>
+        <div class="reanalyze-options">
+          <button class="secondary-btn full-width" id="btn-modal-refuse">
+            ⚡ 重新融合全库规则 (0 GPU 消耗 · 秒级生效)
+          </button>
+          <button class="secondary-btn full-width hidden" id="btn-reanalyze-current-folder">
+            🔄 增量扫描当前选中的文件夹
+          </button>
+          <button class="danger-outline-btn full-width" id="btn-reanalyze-all">
+            🔬 强制全库重新提取 GPU 特征与分类
+          </button>
+        </div>
+
+        <div class="hotswap-section">
+          <div class="insp-label" style="margin-bottom: 6px;">底层视觉主干影子重索引与热切换 (前端零改动)</div>
+          <div class="path-input-row" style="margin-bottom: 0;">
+            <select id="reindex-model-select" class="compact-select" style="flex: 1;"></select>
+            <button class="primary-btn" id="btn-trigger-reindex">热切换重索引</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 人物合并弹窗 -->
+  <div class="modal-backdrop hidden" id="merge-modal">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>合并同一人物的不同相册</h3>
+        <button class="icon-btn" id="btn-close-merge-modal">✕</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">勾选属于同一个人的 2 个或更多头像，它们将合并至第一个选中的人物名下：</p>
+        <div class="merge-persons-grid" id="merge-persons-grid"></div>
+        <div class="modal-footer">
+          <button class="secondary-btn" id="btn-cancel-merge">取消</button>
+          <button class="primary-btn" id="btn-confirm-merge">确认合并所选人物</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 轻提示 Toast -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="/js/app.js"></script>
+</body>
+</html>

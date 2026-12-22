@@ -12,10 +12,11 @@ from pathlib import Path
 
 
 def check_system() -> dict:
+    default_cuda = "/usr/local/cuda" if Path("/usr/local/cuda").exists() else "/usr/local/cuda-12.6"
     info = {
         "python": sys.version.split()[0],
         "arch": platform.machine(),
-        "cuda_home": os.environ.get("CUDA_HOME", "/usr/local/cuda-12.6"),
+        "cuda_home": os.environ.get("CUDA_HOME", str(Path(default_cuda).resolve())),
     }
     meminfo = Path("/proc/meminfo").read_text()
     for line in meminfo.splitlines():
@@ -28,6 +29,7 @@ def check_system() -> dict:
 def check_cuda_runtime() -> dict:
     candidates = [
         "/usr/local/cuda-12.6/lib64/libcudart.so.12",
+        "/usr/local/cuda-12.2/lib64/libcudart.so.12",
         "/usr/local/cuda/lib64/libcudart.so.12",
         "libcudart.so.12",
     ]

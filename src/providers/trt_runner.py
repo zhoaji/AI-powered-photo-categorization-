@@ -20,6 +20,7 @@ class _CudaRuntime:
     def __init__(self) -> None:
         candidates = [
             "/usr/local/cuda-12.6/lib64/libcudart.so.12",
+            "/usr/local/cuda-12.2/lib64/libcudart.so.12",
             "/usr/local/cuda/lib64/libcudart.so.12",
             "libcudart.so.12",
         ]
@@ -321,8 +322,12 @@ class UnifiedModelSession:
 
         if prefer_tensorrt:
             prec = "fp16" if fp16 else "fp32"
-            engine_path = self.onnx_path.with_suffix(f".trt103_{prec}_{engine_tag}.engine")
             try:
+                import tensorrt as trt
+
+                ver_parts = trt.__version__.split(".")
+                ver_tag = f"{ver_parts[0]}{ver_parts[1]}" if len(ver_parts) >= 2 else "trt"
+                engine_path = self.onnx_path.with_suffix(f".trt{ver_tag}_{prec}_{engine_tag}.engine")
                 build_trt_engine_from_onnx(
                     onnx_path=self.onnx_path,
                     engine_path=engine_path,

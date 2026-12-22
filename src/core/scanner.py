@@ -1,4 +1,4 @@
-"""NAS safe directory scanner with @eaDir blacklist, blake3 content deduplication, and drop fuse."""
+"""NAS safe directory scanner with @eaDir blacklist, Apple Live Photo pairing, blake3 content deduplication, and drop fuse."""
 
 from __future__ import annotations
 
@@ -14,6 +14,9 @@ from src.core.db import PhotoDatabase
 from src.core.exif_rules import extract_exif_metadata
 from src.core.thumbnails import prepare_cached_images
 
+LIVE_PAIRABLE_IMAGE_EXTS = {".heic", ".heif", ".jpg", ".jpeg"}
+LIVE_COMPANION_VIDEO_EXTS = (".MOV", ".mov", ".MP4", ".mp4")
+
 
 @dataclass
 class ScanSummary:
@@ -24,6 +27,7 @@ class ScanSummary:
     newly_queued_for_gpu: int
     errors: int
     missing_reconcile: dict[str, Any]
+    live_paired: int = 0
 
 
 def compute_blake3(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
@@ -35,6 +39,24 @@ def compute_blake3(file_path: Path, chunk_size: int = 1024 * 1024) -> str:
                 break
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+def find_live_photo_video(image_path: Path) -> str | None:
+    """Detect sibling Apple Live Photo companion .MOV/.MP4 clip (<= 30 MB) sharing the same stem."""
+    if image_path.suffix.lower() not in LIVE_PAIRABLE_IMAGE_EXTS:
+        return None
+    stem = image_path.stem
+    parent = image_path.parent
+    for v_ext in LIVE_COMPANION_VIDEO_EXTS:
+        cand = parent / f"{stem}{v_ext}"
+        if cand.is_file():
+            try:
+                sz = cand.stat().st_size
+                if 1024 <= sz <= 40 * 1024 * 1024:
+                    return str(cand)
+            except OSError:
+                continue
+    return None
 
 
 class NASScanner:
@@ -66,10 +88,13 @@ class NASScanner:
         return discovered
 
     def scan_pass1(self, root_dir: str | Path) -> ScanSummary:
-        """Pass 1: Fast file discovery, blake3 content dedup, EXIF extraction, and 1280px working cache."""
+        """Pass 1: Fast file discovery, Live Photo pairing, blake3 dedup, EXIF extraction, and 1280px working cache."""
         root = Path(root_dir).resolve()
         if not root.exists() or not root.is_dir():
             raise FileNotFoundError(f"NAS scan target directory not accessible: {root}")
+
+        # Ensure scanned directory is registered in folders table so CLI & Web Studio stay in sync
+        self.db.add_or_get_folder(str(root), root.name)
 
         files = self.iter_valid_image_files(root)
         rt = self.cfg.runtime
@@ -80,6 +105,7 @@ class NASScanner:
         unchanged = 0
         dedup_reused = 0
         newly_queued = 0
+        live_paired = 0
         errors = 0
 
         for fpath in files:
@@ -87,14 +113,17 @@ class NASScanner:
             seen_paths.add(abs_str)
             try:
                 st = fpath.stat()
+                live_vid = find_live_photo_video(fpath)
+                if live_vid:
+                    live_paired += 1
+
                 existing_file = self.db.get_file_record(abs_str)
                 if (
                     existing_file
                     and existing_file["file_size"] == st.st_size
                     and abs(float(existing_file["mtime"]) - st.st_mtime) < 1e-3
                 ):
-                    # File untouched since last scan -> ensure not marked missing
-                    if existing_file["is_missing"]:
+                    if existing_file["is_missing"] or (live_vid and not existing_file.get("live_video_path")):
                         self.db.upsert_photo_and_file(
                             photo_id=existing_file["photo_id"],
                             file_path=abs_str,
@@ -102,6 +131,7 @@ class NASScanner:
                             mtime=st.st_mtime,
                             folder_hint=fpath.parent.name,
                             filename=fpath.name,
+                            live_video_path=live_vid,
                         )
                     unchanged += 1
                     continue
@@ -113,8 +143,7 @@ class NASScanner:
                     and existing_photo.get("work_img_path")
                     and Path(existing_photo["work_img_path"]).exists()
                 ):
-                    # Content hash already exists (moved/renamed folder or duplicate backup)!
-                    # 0 image decode & 0 GPU re-inference!
+                    # Content hash already exists (moved/renamed folder or duplicate backup) -> 0 GPU re-inference!
                     already_indexed = self.db.upsert_photo_and_file(
                         photo_id=photo_id,
                         file_path=abs_str,
@@ -122,6 +151,7 @@ class NASScanner:
                         mtime=st.st_mtime,
                         folder_hint=fpath.parent.name,
                         filename=fpath.name,
+                        live_video_path=live_vid,
                     )
                     if already_indexed:
                         dedup_reused += 1
@@ -149,6 +179,7 @@ class NASScanner:
                     mtime=st.st_mtime,
                     folder_hint=fpath.parent.name,
                     filename=fpath.name,
+                    live_video_path=live_vid,
                     width=prepared.orig_width,
                     height=prepared.orig_height,
                     mime_type=prepared.mime_type,
@@ -169,7 +200,6 @@ class NASScanner:
                     newly_queued += 1
             except Exception as exc:
                 errors += 1
-                # Isolate single corrupted image without halting batch scan
                 fallback_id = f"err_{blake3.blake3(abs_str.encode('utf-8')).hexdigest()[:24]}"
                 self.db.upsert_photo_and_file(
                     photo_id=fallback_id,
@@ -193,4 +223,5 @@ class NASScanner:
             newly_queued_for_gpu=newly_queued,
             errors=errors,
             missing_reconcile=reconcile_res,
+            live_paired=live_paired,
         )

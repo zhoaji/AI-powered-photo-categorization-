@@ -14,9 +14,9 @@ class ScanRequest(BaseModel):
 
 class TagPatchItem(BaseModel):
     tag: str = Field(..., description="One of the 9 business category names (or custom tag)")
-    state: Literal["active", "rejected"] = Field(
+    state: Literal["active", "rejected", "auto"] = Field(
         default="active",
-        description="'active' locks tag on; 'rejected' permanently suppresses false positive",
+        description="'active' locks tag on; 'rejected' permanently suppresses false positive; 'auto' unlocks override",
     )
     note: str = Field(default="manual_user_override")
 
@@ -25,12 +25,45 @@ class TagPatchRequest(BaseModel):
     updates: list[TagPatchItem]
 
 
+class BatchTagPatchRequest(BaseModel):
+    photo_ids: list[str]
+    tag: str
+    state: Literal["active", "rejected"] = "active"
+    note: str = "batch_user_override"
+
+
 class ReindexRequest(BaseModel):
     target_embedding_model_id: str = Field(
         ..., description="Model ID registered in configs/models.yaml (e.g. siglip2_so400m_fp16)"
     )
     activate_on_complete: bool = Field(default=True)
     run_async: bool = Field(default=True)
+
+
+class AddFolderRequest(BaseModel):
+    path: str
+    run_async: bool = True
+
+
+class PhotoIdsRequest(BaseModel):
+    photo_ids: list[str]
+    delete_disk: bool = False
+
+
+class ReanalyzeStudioRequest(BaseModel):
+    photo_ids: list[str] | None = None
+    folder_id: int | None = None
+    all: bool = False
+    run_async: bool = True
+
+
+class RenamePersonRequest(BaseModel):
+    name: str
+
+
+class MergePersonsRequest(BaseModel):
+    target_id: int
+    source_ids: list[int]
 
 
 class TagDTO(BaseModel):
