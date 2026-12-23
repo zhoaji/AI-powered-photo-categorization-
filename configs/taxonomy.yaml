@@ -1,7 +1,7 @@
 # 9 大业务类别语义体系、三道防误判门禁与跨类抑制规则配置
 # 修改本文件后无需重新跑图片 GPU 推理，调用 POST /api/v1/admin/refuse 即可秒级重算全库标签
 
-schema_version: "1.2.0"
+schema_version: "2.0.0"
 
 # ==============================================================================
 # 1. NAS 扫描忽略规则
@@ -42,19 +42,19 @@ scanner:
 # ==============================================================================
 face_gates:
   gate1_geometry:
-    min_short_edge_px_at_1280: 24   # 基于 1280px 工作图的最小人脸框短边，过滤极远蚂蚁路人
-    min_aspect_ratio: 0.52
-    max_aspect_ratio: 1.48
+    min_short_edge_px_at_1280: 20   # 适度放宽至 20px 以提升全身/远景合影召回（Gate 2 SO400M-384 严审防误检）
+    min_aspect_ratio: 0.50
+    max_aspect_ratio: 1.50
     min_eye_dist_ratio: 0.16
     max_eye_dist_ratio: 0.75
-    max_eye_tilt_ratio: 0.48
+    max_eye_tilt_ratio: 0.50
     crop_expand_ratio: 1.85
 
   gate2_contrastive:
-    temperature: 2.0                # 适配 SigLIP scale~112 的组间 Softmax 温度
+    temperature: 2.0                # 适配 SigLIP 2 scale~115 的组间 Softmax 温度
     accept_human_group_prob: 0.55   # G_human 在 6 组互斥竞争中的胜出概率门槛
     reject_human_group_prob: 0.30   # 低于此值直接一票否决，记录对应硬负向原因
-    accept_logit_margin: 1.20       # L_human - max(L_non_human) 最小裕度
+    accept_logit_margin: 1.15       # L_human - max(L_non_human) 最小裕度
     min_human_sigmoid_prob: 0.08    # 绝对真人语义最低门槛
     groups:
       G_human:
@@ -84,18 +84,20 @@ face_gates:
 
   group_photo_rules:
     min_valid_faces: 2
-    min_foreground_face_area_ratio: 0.0035
-    secondary_to_primary_area_ratio: 0.22
+    min_foreground_face_area_ratio: 0.0015  # 适度放宽以召回全身站姿/大场景多人合影
+    secondary_to_primary_area_ratio: 0.22   # 依然过滤远处微小路人
     crowd_mode_min_faces: 4
     crowd_median_to_max_ratio: 0.16
 
   body_fallback:
     enabled: true
-    min_sigmoid_prob: 0.55
-    min_margin_over_negatives: 3.50
+    min_sigmoid_prob: 0.45
+    min_margin_over_negatives: 2.60
     positive_prompts:
       - "a person seen from behind"
       - "a real human standing or walking in a photograph"
+      - "a full-body photo of a person wearing clothes outdoors or indoors"
+      - "people walking, sitting, or posing for a photo"
     negative_prompts:
       - "a monkey, ape, gorilla, or wild animal"
       - "a statue, sculpture, scarecrow, mannequin, or doll"
@@ -145,97 +147,125 @@ travel_rules:
     - "tour"
 
 # ==============================================================================
-# 5. 九大业务类别语义 Prompt 与融合阈值
+# 5. 九大业务类别语义 Prompt 与融合阈值 (v2.0 面向真实 NAS 海量照片优化召回与精度)
 # ==============================================================================
 categories:
   是否手机截图:
-    min_score: 0.70
+    min_score: 0.68
     screenshot_common_widths: [720, 750, 828, 1080, 1125, 1170, 1179, 1200, 1206, 1242, 1260, 1284, 1290, 1320, 1440]
     positive_prompts:
       - "a mobile phone screenshot showing app user interface"
       - "a smartphone screen capture of social media feed or chat messages"
       - "digital mobile app UI with status bar, clock, battery icon, and menus"
+      - "a screenshot of a WeChat chat, Xiaohongshu post, Taobao product page, or mobile webpage"
+      - "a phone screen capture showing payment receipt, QR code, order details, or map app"
+      - "a vertical mobile app interface screenshot with clean flat digital text"
     negative_prompts:
       - "a real camera photograph of people, pets, flowers, or outdoor nature"
       - "a physical paper document or invoice placed on a wooden desk"
 
   文档:
-    min_sigmoid_prob: 0.35
-    min_logit_margin: 2.50
+    min_sigmoid_prob: 0.25
+    min_logit_margin: 1.80
     min_ocr_boxes_boost: 5
     positive_prompts:
       - "a physical paper invoice, receipt, or printed document on a desk"
       - "a photo of a printed contract, letter, book page, or paper form"
       - "a whiteboard with text or presentation slide projected on a screen"
+      - "a handwritten notebook page, study notes, exam paper, or printed manual"
+      - "a photo of an ID card, passport page, driver license, certificate, or business card"
+      - "a computer monitor or laptop screen showing a document, spreadsheet, or code"
+      - "a photographed printed paper sheet, flyer, brochure, or menu with text"
     negative_prompts:
       - "a street scene with shop signs or outdoor buildings"
       - "a mobile phone app UI screenshot"
       - "a portrait of a person, pet, flower, or natural landscape"
 
   人物:
-    min_primary_face_area_ratio: 0.0030
+    min_primary_face_area_ratio: 0.0012
 
   合照:
     enabled: true
 
   风景:
-    min_sigmoid_prob: 0.25
-    min_logit_margin: 2.20
-    max_face_area_ratio_suppress: 0.09
+    min_sigmoid_prob: 0.18
+    min_logit_margin: 1.60
+    max_face_area_ratio_suppress: 0.12
     positive_prompts:
       - "a scenic landscape of mountains, lake, river, ocean, or forest"
       - "outdoor nature scenery with water, hills, trees, and horizon"
       - "a wide cityscape, architectural landmark, or countryside view"
+      - "an outdoor park view, streetscape, bridge, coastline, or city skyline"
+      - "a scenic view of grassland, valley, waterfall, snow mountain, or desert"
+      - "a night cityscape with illuminated buildings and streets"
+      - "a field of blooming flowers with hills, trees, or open sky in the distance"
     negative_prompts:
-      - "a close-up portrait of a person, cat, dog, or monkey"
-      - "a close-up macro photo of a single flower or potted plant"
-      - "an indoor room, food plate, or paper document on a desk"
+      - "an indoor room, bedroom, bathroom, office desk, or food plate"
+      - "a paper document, receipt, contract, or mobile phone screenshot"
+      - "a studio headshot or tight close-up of a single animal face"
 
   宠物:
-    min_sigmoid_prob: 0.35
-    min_logit_margin: 2.80
+    min_sigmoid_prob: 0.25
+    min_logit_margin: 2.00
     positive_prompts:
       - "a domestic pet cat or tabby cat"
       - "a domestic pet dog or puppy"
       - "a pet rabbit, hamster, guinea pig, or pet parrot"
+      - "a cute house cat sleeping or sitting indoors"
+      - "a golden retriever, corgi, shiba inu, poodle, or husky pet dog"
+      - "a british shorthair, ragdoll, orange cat, or calico kitten"
+      - "a small pet animal kept at home"
     negative_prompts:
       - "a wild monkey, macaque, ape, gorilla, or zoo animal"
       - "a plush stuffed toy, cartoon meme, statue, or flower"
       - "a human person or outdoor landscape with no pets"
 
   植物:
-    min_sigmoid_prob: 0.30
-    min_logit_margin: 2.50
+    min_sigmoid_prob: 0.22
+    min_logit_margin: 1.90
     strict_when_face_area_above: 0.015
     positive_prompts:
       - "a close-up photo of blooming flowers and petals"
       - "a daisy, sunflower, rose, or colorful flower blossom"
       - "a potted plant, green leaves, or flower bouquet as main subject"
+      - "houseplants, succulents, bonsai, or indoor potted greenery"
+      - "cherry blossom branches, lotus flowers, tulips, or blooming garden flowers"
+      - "lush green trees, forest foliage, moss, or botanical garden plants"
+      - "a close-up of autumn leaves, maple foliage, or wildflowers"
     negative_prompts:
       - "a portrait of people standing outdoors with distant trees"
-      - "a wide mountain lake landscape or sky view"
       - "an animal, cat, dog, monkey, or paper document"
+      - "a mobile phone screenshot or indoor office desk"
 
   天空:
-    min_sigmoid_prob: 0.28
-    min_logit_margin: 2.00
+    min_sigmoid_prob: 0.20
+    min_logit_margin: 1.50
     check_upper_crop: true
-    max_face_area_ratio_suppress: 0.06
+    max_face_area_ratio_suppress: 0.10
     positive_prompts:
       - "blue sky and white clouds"
       - "sunset, sunrise, twilight sky, or dramatic clouds over horizon"
       - "night sky with stars or rainbow in the sky"
+      - "golden hour sky with orange and pink evening glow"
+      - "fluffy cumulus clouds across an expansive bright sky"
+      - "clear azure sky above mountains, ocean, or city buildings"
+      - "moody dramatic storm clouds or sunlit sky rays"
     negative_prompts:
       - "an indoor wall, ceiling, wooden desk, or paper document"
       - "a close-up of a flower, animal, or human face with no sky"
 
   旅游照片:
-    visual_fallback_min_sigmoid_prob: 0.65
-    visual_fallback_min_logit_margin: 4.50
+    visual_fallback_min_sigmoid_prob: 0.45
+    visual_fallback_min_logit_margin: 3.00
     positive_prompts:
       - "view from an airplane cabin window over wing and clouds"
       - "famous world tourist landmark, ancient monument, or resort beach"
       - "airport boarding pass and passport for travel"
+      - "a scenic tourist viewpoint, observation deck, cable car, or mountain summit"
+      - "historic temple, ancient town street, palace, castle, or museum attraction"
+      - "tropical vacation resort, palm beach, hotel pool, or cruise ship deck"
+      - "train station platform, high-speed train window view, or luggage suitcase for trip"
+      - "tourists sightseeing and taking photos at a scenic landmark"
     negative_prompts:
       - "everyday home room, office desk, pet, close-up flower, or paper invoice"
       - "ordinary studio portrait or mobile screenshot"

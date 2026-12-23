@@ -111,8 +111,12 @@ class SigLIP2Provider(EmbeddingProvider):
         if self._vision_session is None:
             v_onnx = self._resolve_onnx_path("vision_onnx_file", "vision_onnx_fallback")
             h = self.input_size
-            max_b = max(self.batch_size, 8)
-            opt_b = min(4, max_b)
+            if h >= 384:
+                max_b = max(self.batch_size, 4)
+                opt_b = min(2, max_b)
+            else:
+                max_b = max(self.batch_size, 8)
+                opt_b = min(4, max_b)
             # Determine actual input tensor name via lightweight onnx header or default 'pixel_values'
             profiles = {
                 "pixel_values": ((1, 3, h, h), (opt_b, 3, h, h), (max_b, 3, h, h)),
@@ -123,6 +127,7 @@ class SigLIP2Provider(EmbeddingProvider):
                 fp16=self.fp16,
                 input_profiles=profiles,
                 engine_tag=f"b{max_b}_{h}",
+                workspace_mb=1024,
             )
         return self._vision_session
 

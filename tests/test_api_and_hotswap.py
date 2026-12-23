@@ -336,3 +336,110 @@ def test_decoupled_api_and_shadow_reindex_model_hotswap(tmp_path: Path) -> None:
     final_tags = {t["tag"] for t in detail["tags"]}
     assert {"风景", "天空", "旅游照片"}.issubset(final_tags)
     assert "植物" not in final_tags
+
+
+def test_body_fallback_recovers_full_body_but_blocks_rejected_monkey_and_flower() -> None:
+    cfg = load_config()
+    fusion = FusionEngine(cfg)
+    dummy_vec = np.ones(16, dtype=np.float32) / 4.0
+    base_photo = {
+        "photo_id": "test_fb",
+        "width": 1600,
+        "height": 1200,
+        "mime_type": "image/jpeg",
+        "has_camera_exif": 1,
+    }
+
+    # Case A: Gate 1 rejected a tiny/low-score face candidate (passed_gate1=False), no Gate 2 non-human rejection.
+    # Full-body fallback MUST recover '人物'!
+    tiny_failed_gate1 = FaceCandidate(
+        bbox_xyxy=[600.0, 200.0, 616.0, 218.0],
+        norm_bbox_xyxy=[0.375, 0.166, 0.385, 0.181],
+        score=0.61,
+        landmarks_5=[[604, 205], [612, 205], [608, 209], [605, 214], [611, 214]],
+        area_ratio=0.00015,
+        short_edge_px=16.0,
+        passed_gate1=False,
+        gate1_reason="tiny_background_face",
+    ).to_dict()
+    person_body_emb = ScriptedEmbeddingProvider(
+        "test_emb",
+        16,
+        {
+            "full-body photo of a person": 4.2,
+            "people walking": 3.8,
+        },
+    )
+    res_rec = fusion.fuse_photo(
+        photo_row=base_photo,
+        global_vec=dummy_vec,
+        signals={"face_gate1": {"payload": {"candidates": [tiny_failed_gate1]}}},
+        emb_prov=person_body_emb,
+    )
+    assert "人物" in {t["tag"] for t in res_rec.predicted_tags}
+    assert any(t["source"] == "body_fallback" for t in res_rec.predicted_tags if t["tag"] == "人物")
+
+    # Case B: Gate 2 explicitly rejected crop as G_primate -> body_fallback MUST stay blocked!
+    monkey_emb = ScriptedEmbeddingProvider(
+        "test_emb",
+        16,
+        {
+            "monkey": 5.5,
+            "full-body photo of a person": 4.2,
+            "people walking": 3.8,
+        },
+    )
+    res_blk = fusion.fuse_photo(
+        photo_row=base_photo,
+        global_vec=dummy_vec,
+        signals={
+            "face_gate1": {"payload": {"candidates": [_make_face_cand(0.05)]}},
+            "face_crop_embeddings": {"payload": {"crop_vectors": [dummy_vec.tolist()]}},
+        },
+        emb_prov=monkey_emb,
+    )
+    assert "人物" not in {t["tag"] for t in res_blk.predicted_tags}
+
+
+def test_vlm_json_parser_and_9cat_assist_fusion() -> None:
+    from src.providers.vlm_provider import _extract_json_object
+
+    raw = """<think>
+    The image shows a cute dog sitting on grass next to a park bench.
+    </think>
+    ```json
+    {"tags": ["宠物", "风景"], "is_real_human_present": false, "real_human_count": 0, "reason": "草地上的宠物狗", "confidence": 0.91}
+    ```"""
+    parsed = _extract_json_object(raw)
+    assert parsed["tags"] == ["宠物", "风景"]
+    assert parsed["is_real_human_present"] is False
+
+    # Verify FusionEngine merges valid vlm_classify tags while rescuing an otherwise untagged photo
+    cfg = load_config()
+    fusion = FusionEngine(cfg)
+    dummy_vec = np.ones(16, dtype=np.float32) / 4.0
+    weak_emb = ScriptedEmbeddingProvider("test_emb", 16, {})
+    photo = {
+        "photo_id": "vlm_rescue_01",
+        "width": 1200,
+        "height": 900,
+        "mime_type": "image/jpeg",
+        "has_camera_exif": 1,
+    }
+    res = fusion.fuse_photo(
+        photo_row=photo,
+        global_vec=dummy_vec,
+        signals={
+            "vlm_classify": {
+                "payload": {
+                    "tags": ["宠物", "风景", "不存在的标签"],
+                    "reason": "草地上的宠物狗",
+                    "confidence": 0.88,
+                }
+            }
+        },
+        emb_prov=weak_emb,
+    )
+    tag_map = {t["tag"]: t for t in res.predicted_tags}
+    assert set(tag_map.keys()) == {"宠物", "风景"}
+    assert tag_map["宠物"]["source"] == "vlm_assist"

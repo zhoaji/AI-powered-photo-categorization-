@@ -293,6 +293,7 @@ class PhotoPipeline:
                 "text_det": text_id,
                 "region_embeddings": emb_id,
                 "face_crop_embeddings": emb_id,
+                "vlm_classify": self.cfg.active_models["verifier"],
             },
         )
         decision = self.fusion.fuse_photo(
@@ -304,6 +305,47 @@ class PhotoPipeline:
         applied = self.db.apply_fused_tags(
             pid, decision.predicted_tags, schema_version=self.cfg.schema_version
         )
+
+        # Optional Gate 3 / 9-Category VLM Assist for untagged or borderline photos
+        verifier = self.registry.get_verifier_provider()
+        if getattr(verifier, "enabled", False):
+            assist_mode = str(getattr(verifier, "assist_mode", "untagged_and_borderline")).lower()
+            borderline_thresh = float(getattr(verifier, "borderline_conf_thresh", 0.72))
+            max_conf = max((float(t["confidence"]) for t in applied), default=0.0)
+            should_assist = (
+                assist_mode == "all"
+                or (
+                    assist_mode == "untagged_and_borderline"
+                    and (len(applied) == 0 or max_conf < borderline_thresh)
+                )
+            )
+            if should_assist and (
+                force_recompute or not self.db.has_signal(pid, "vlm_classify", verifier.model_id)
+            ):
+                try:
+                    vlm_res = verifier.classify_photo_9cat(
+                        work_img,
+                        context_hints={
+                            "has_camera_exif": bool(photo_row.get("has_camera_exif")),
+                            "trip_id": photo_row.get("trip_id"),
+                            "existing_tags": [t["tag"] for t in applied],
+                        },
+                    )
+                    if vlm_res is not None:
+                        self.db.save_signal(pid, "vlm_classify", verifier.model_id, vlm_res)
+                        signals["vlm_classify"] = {"model_id": verifier.model_id, "payload": vlm_res}
+                        decision = self.fusion.fuse_photo(
+                            photo_row=photo_row,
+                            global_vec=global_vec,
+                            signals=signals,
+                            emb_prov=emb_prov,
+                        )
+                        applied = self.db.apply_fused_tags(
+                            pid, decision.predicted_tags, schema_version=self.cfg.schema_version
+                        )
+                except Exception as exc:
+                    print(f"[PhotoPipeline] VLM assist skipped for {pid[:8]}: {exc}")
+
         active_tag_names = {t["tag"] for t in applied}
         face_count = self._sync_person_clusters_for_photo(
             pid=pid,
@@ -414,6 +456,9 @@ class PhotoPipeline:
                 self._refuse_photo_rows(already_done, emb_id)
 
             vlm_sum = self.drain_vlm_review_queue()
+            verifier = self.registry.get_verifier_provider()
+            if getattr(verifier, "enabled", False):
+                verifier.unload()
 
             elapsed = round(time.perf_counter() - t0, 2)
             summary = {
@@ -544,6 +589,7 @@ class PhotoPipeline:
                     "text_det": text_id,
                     "region_embeddings": emb_id,
                     "face_crop_embeddings": emb_id,
+                    "vlm_classify": self.cfg.active_models["verifier"],
                 },
             )
             decision = self.fusion.fuse_photo(

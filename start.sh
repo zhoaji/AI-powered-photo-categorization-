@@ -14,13 +14,17 @@ if [[ ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
 fi
 
 # 首次运行若尚未准备模型权重，则自动拉取并预编译 TensorRT FP16 引擎与提示词向量缓存
-if [[ ! -f "$PROJECT_DIR/data/models/scrfd_10g/det_10g.onnx" ]] || [[ ! -f "$PROJECT_DIR/data/models/ppocr_v4_det/ch_PP-OCRv4_det_infer.onnx" ]]; then
-  echo "[INFO] 首次启动：正在准备本地视觉、人脸与文本检测模型权重..."
+ACTIVE_EMB_ID="$("$PROJECT_DIR/.venv/bin/python" -c "from src.core.config import load_config; print(load_config().active_models['embedding'])")"
+if [[ ! -f "$PROJECT_DIR/data/models/scrfd_10g/det_10g.onnx" ]] \
+  || [[ ! -f "$PROJECT_DIR/data/models/ppocr_v4_det/ch_PP-OCRv4_det_infer.onnx" ]] \
+  || [[ ! -f "$PROJECT_DIR/data/models/sface/face_recognition_sface_2021dec.onnx" ]] \
+  || [[ ! -d "$PROJECT_DIR/data/models/${ACTIVE_EMB_ID}" ]]; then
+  echo "[INFO] 首次启动：正在准备本地视觉 (${ACTIVE_EMB_ID})、人脸、聚类与文本检测模型权重..."
   "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/download_models.py"
 fi
 
-if ! compgen -G "$PROJECT_DIR/data/models/siglip2_base_fp16/prompt_cache_*.npz" > /dev/null; then
-  echo "[INFO] 正在构建/预热 GPU TensorRT FP16 引擎并预缓存分类提示词向量..."
+if ! compgen -G "$PROJECT_DIR/data/models/${ACTIVE_EMB_ID}/prompt_cache_*.npz" > /dev/null; then
+  echo "[INFO] 正在构建/预热 GPU TensorRT FP16 引擎 (${ACTIVE_EMB_ID}) 并预缓存分类提示词向量..."
   "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/export_trt.py"
 fi
 

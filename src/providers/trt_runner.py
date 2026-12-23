@@ -313,6 +313,7 @@ class UnifiedModelSession:
         fp16: bool = True,
         input_profiles: dict[str, tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] | None = None,
         engine_tag: str = "default",
+        workspace_mb: int = 1024,
     ) -> None:
         self.onnx_path = Path(onnx_path)
         self.backend = "onnxruntime"
@@ -333,6 +334,7 @@ class UnifiedModelSession:
                     engine_path=engine_path,
                     input_profiles=input_profiles or {},
                     fp16=fp16,
+                    workspace_mb=workspace_mb,
                 )
                 self._trt_sess = TRTEngineSession(engine_path)
                 self.backend = f"tensorrt_{prec}"

@@ -740,11 +740,14 @@ travel_rules:
 # （由于向量按 model_id 分表隔离存储，随时改回 "siglip2_base_fp16" + refuse 即可秒级无损回滚）
 ```
 
-#### 操作 4：按需开启门禁 3（本地 Ollama VLM 灰区自动复核）
-本机已安装 `ollama`。若希望对门禁 2 落在灰区（`ambiguous`，约占 1%~3%）的极难边界样本启用多模态大模型兜底裁决：
-1. 先拉取轻量视觉模型：`ollama pull qwen2.5vl:3b`
-2. 在 [configs/models.yaml](file:///home/nvidia/Desktop/photo%20analysis/configs/models.yaml) 中将 `providers.ollama_vlm_verifier.enabled` 设为 `true`。
-3. 配置中已预设 `keep_alive: "0s"`，每次复核完队列中的少量灰区样本后会**立即自动从统一内存中卸载 VLM**，平时常驻内存为 0。
+#### 操作 4：按需开启 VLM 二阶段辅助复核 / 未分类兜底（支持 Ollama 与 `llama-server`）
+系统已内置 [src/providers/vlm_provider.py](file:///home/nvidia/Desktop/photo%20analysis/src/providers/vlm_provider.py)，同时支持 `api_style: "ollama"` 与 `api_style: "openai"`（兼容本机 `llama-server`）。开启后可对**灰区人脸裁剪框（门禁 3）**以及**未命中分类/低置信度边界照片（9 类别结构化 JSON 兜底）**进行二次复核，自动剥离 `<think>` 思考块并遵守跨类抑制与防误判硬门禁：
+1. 拉取本地视觉大模型（例如 `ollama pull qwen3-vl:4b` 或启动 `llama-server` 挂载本机 `~/.cache/llama.cpp/` 中的 `Qwen3-VL-2B-Instruct-Q4_K_M.gguf`）。
+2. 在 [configs/models.yaml](file:///home/nvidia/Desktop/photo%20analysis/configs/models.yaml) 中修改 `providers.ollama_vlm_verifier`：
+   - `enabled: true`
+   - `assist_mode: "untagged_and_borderline"`（可选 `"off"` | `"untagged_and_borderline"` | `"all"`）
+   - 若接 `llama-server`，设 `api_style: "openai"` 及 `endpoint: "http://127.0.0.1:8080"`。
+3. Ollama 模式下默认 `keep_alive: "0s"`，批处理结束会**立即自动从统一内存中卸载 VLM**，平时常驻内存为 0。
 
 #### 操作 5：利用人工纠偏数据 2 秒训练个人专属线性校准头
 当你通过 `PATCH /api/v1/photos/{id}/tags` 积累了一批人工添加（`active`）或人工剔除（`rejected`）标签后（每个需校准类别正负样本各 ≥ 4 张），可直接运行：
@@ -770,11 +773,15 @@ travel_rules:
 
 ## 10. 本机（Jetson Orin 16GB）实测性能与精度基线
 
-- **模型同驻后端**：`siglip2_base_fp16` (`tensorrt_fp16`) + `scrfd_10g_fp16` (`tensorrt_fp16`) + `ppocr_v4_det_fp16` (`tensorrt_fp16`) 共享**单 CUDA Context**
-- **视觉编码吞吐量**：**`61.7 张/秒`** (`16.21 ms/张`)
-- **人脸检测 + 门禁 1 延迟**：**`23.14 ms/张`**
-- **轻量文本布局检测延迟**：**`36.79 ms/张`**
-- **零 GPU 规则重算速度 (`refuse`)**：12 张全信号重融合耗时 **`0.108 秒`**（万张级在秒级完成）
-- **进程峰值主机内存 (RSS)**：**`0.82 GiB`**（启动预编译 Prompt 后自动卸载 565MB Text Tower）
-- **运行期剩余可用统一内存**：**`6.87 GiB / 15.29 GiB`**
-- **11 类真实难例防误判回归测试**：**`11 / 11 (100.0%)` 全通过**
+- **当前默认激活模型组合（共享单 CUDA Context）**：
+  - 语义主干：**`siglip2_so400m_fp16`**（400M Vision，`384×384`，`1152-D`，`tensorrt_fp16`；保留轻量高速备选 `siglip2_base_fp16`）
+  - 人脸检测 + 关键点：`scrfd_10g_fp16` (`tensorrt_fp16`)
+  - 人物身份聚类：`sface_2021dec` (128-D ONNX)
+  - 轻量文本布局检测：`ppocr_v4_det_fp16` (`tensorrt_fp16`)
+- **视觉编码吞吐量（SO400M-384 FP16）**：**`9.1 张/秒`** (`110.24 ms/张`，含 `384×384` 高清 `729 token` 细节表征)
+- **人脸检测 + 门禁 1 延迟**：**`17.31 ms/张`**
+- **轻量文本布局检测延迟**：**`23.73 ms/张`**
+- **进程峰值主机内存 (RSS)**：**`2.03 GiB`**（启动预编译 Prompt 后自动卸载 1.35 GiB Text Tower）
+- **运行期剩余可用统一内存**：**`7.24 GiB / 15.29 GiB`**（余量充裕，可并行拉起本地 Web 工作台或按需开启 VLM 复核）
+- **11 类真实难例防误判回归测试**：**`11 / 11 (100.0%)` 全通过**（花/猕猴/猫/单人+路人/合照/旅游无GPS继承/带人脸截图抑制/纸质发票）
+- **自动化单元与前后端集成测试**：**`12 / 12` 全通过**（含全身/侧脸 `body_fallback` 召回与猴/花硬拦截、VLM `<think>` JSON 解析与 9 类融合测试）

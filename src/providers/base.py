@@ -165,5 +165,11 @@ class VerifierProvider(ABC):
     ) -> VerifierResult:
         """Adjudicate whether an ambiguous crop is a real living human."""
 
+    def classify_photo_9cat(
+        self, image: Image.Image, context_hints: dict[str, Any] | None = None
+    ) -> dict[str, Any] | None:
+        """Optional full 9-category structured adjudication for untagged or borderline photos."""
+        return None
+
     def unload(self) -> None:
         """Unload VLM immediately after review queue drains."""

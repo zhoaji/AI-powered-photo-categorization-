@@ -55,9 +55,19 @@ class FusionEngine:
     ) -> dict[str, Any]:
         pos_logits, pos_probs = emb_prov.score_image_against_prompts(vec, pos_prompts)
         best_idx = int(np.argmax(pos_logits)) if len(pos_logits) else 0
-        best_pos_logit = float(pos_logits[best_idx]) if len(pos_logits) else -20.0
-        best_pos_prob = float(pos_probs[best_idx]) if len(pos_probs) else 0.0
         best_pos_prompt = pos_prompts[best_idx] if pos_prompts else ""
+        if len(pos_logits) >= 2:
+            sorted_pos = np.sort(pos_logits)[::-1]
+            eff_pos_logit = float(0.65 * sorted_pos[0] + 0.35 * sorted_pos[1])
+            eff_pos_prob = _sigmoid_scalar(eff_pos_logit)
+        elif len(pos_logits) == 1:
+            eff_pos_logit = float(pos_logits[0])
+            eff_pos_prob = float(pos_probs[0])
+        else:
+            eff_pos_logit = -20.0
+            eff_pos_prob = 0.0
+        best_pos_logit = eff_pos_logit
+        best_pos_prob = eff_pos_prob
 
         if neg_prompts:
             neg_logits, _ = emb_prov.score_image_against_prompts(vec, neg_prompts)
@@ -294,6 +304,19 @@ class FusionEngine:
                 ocr_ui_bonus = 0.16
             if meta_prior["hard_match"]:
                 sc_final = max(meta_prior["prior_score"], 0.60 * meta_prior["prior_score"] + 0.40 * ui_visual_score)
+            elif (
+                best_ui["margin"] >= 1.5
+                and best_ui["best_pos_prob"] >= 0.35
+                and (
+                    meta_prior["prior_score"] >= 0.25
+                    or (ocr_boxes >= 3 and ocr_horiz >= 0.65)
+                )
+            ):
+                # Non-EXIF mobile screenshots (including JPGs without "Screenshot" in filename)
+                sc_final = min(
+                    0.96,
+                    max(0.74, 0.30 * meta_prior["prior_score"] + 0.72 * ui_visual_score + ocr_ui_bonus),
+                )
             else:
                 # For WeChat JPGs without EXIF (prior_score == 0), requires strong UI visual + OCR layout!
                 sc_final = min(0.98, 0.35 * meta_prior["prior_score"] + 0.80 * ui_visual_score + ocr_ui_bonus)
@@ -356,6 +379,12 @@ class FusionEngine:
         person_cfg = cats_cfg["人物"]
         min_face_area = float(person_cfg.get("min_primary_face_area_ratio", 0.0030))
 
+        has_non_human_face_rejection = any(
+            r["decision"] == "reject"
+            and r["winning_group"] in ("G_flora", "G_primate", "G_animal", "G_artificial", "G_2d_media")
+            for r in gate2_reports
+        )
+
         if verified_faces and max_face_area >= min_face_area:
             top_f = verified_faces[0]
             person_conf = min(
@@ -378,9 +407,14 @@ class FusionEngine:
                     ],
                 },
             }
-        elif not candidates and fg_cfg.get("body_fallback", {}).get("enabled", True):
-            # Back-view / silhouette person fallback ONLY when 0 face candidates were triggered
-            # (if a face candidate was detected and REJECTED as monkey/flower/statue, NEVER override via fallback!)
+        elif (
+            not verified_faces
+            and not has_non_human_face_rejection
+            and fg_cfg.get("body_fallback", {}).get("enabled", True)
+        ):
+            # Full-body / side-profile / back-view / distant person fallback:
+            # Recovers real humans whose faces failed Gate 1 (tiny/blurry/low-score),
+            # while STILL staying 100% blocked whenever Gate 2 explicitly rejected a flower/monkey/statue/cartoon!
             bf_cfg = fg_cfg["body_fallback"]
             bf_score = self._contrastive_score(
                 emb_prov, global_vec, bf_cfg["positive_prompts"], bf_cfg["negative_prompts"]
@@ -490,7 +524,7 @@ class FusionEngine:
         # 7. 天空 (Global + Upper-2/3 sky prominence verification)
         # ------------------------------------------------------------------
         sky_cfg = cats_cfg["天空"]
-        if max_face_area <= float(sky_cfg.get("max_face_area_ratio_suppress", 0.06)):
+        if max_face_area <= float(sky_cfg.get("max_face_area_ratio_suppress", 0.10)):
             sky_global = self._contrastive_score(
                 emb_prov, global_vec, sky_cfg["positive_prompts"], sky_cfg["negative_prompts"]
             )
@@ -501,16 +535,15 @@ class FusionEngine:
                 if sky_upper_vec is not None
                 else sky_global
             )
-            eff_prob = 0.5 * sky_global["best_pos_prob"] + 0.5 * sky_upper["best_pos_prob"]
-            eff_margin = 0.45 * sky_global["margin"] + 0.55 * sky_upper["margin"]
+            eff_prob = 0.40 * sky_global["best_pos_prob"] + 0.60 * sky_upper["best_pos_prob"]
+            eff_margin = 0.40 * sky_global["margin"] + 0.60 * sky_upper["margin"]
             if (
                 eff_prob >= float(sky_cfg.get("min_sigmoid_prob", 0.15))
                 and eff_margin >= float(sky_cfg.get("min_logit_margin", 0.45))
-                and sky_global["margin"] > 0.10
             ):
                 active_tags["天空"] = {
                     "tag": "天空",
-                    "confidence": round(0.5 * (sky_global["confidence"] + sky_upper["confidence"]), 4),
+                    "confidence": round(0.40 * sky_global["confidence"] + 0.60 * sky_upper["confidence"], 4),
                     "source": "fusion",
                     "evidence": {
                         "global_margin": sky_global["margin"],
@@ -523,7 +556,7 @@ class FusionEngine:
         # 8. 风景 (Scenic nature/cityscape, suppressed on giant close-up selfies)
         # ------------------------------------------------------------------
         land_cfg = cats_cfg["风景"]
-        if max_face_area <= float(land_cfg.get("max_face_area_ratio_suppress", 0.09)):
+        if max_face_area <= float(land_cfg.get("max_face_area_ratio_suppress", 0.12)):
             land_sc = self._contrastive_score(
                 emb_prov, global_vec, land_cfg["positive_prompts"], land_cfg["negative_prompts"]
             )
@@ -609,6 +642,30 @@ class FusionEngine:
                         "confidence": round(p_prob, 4),
                         "source": "probe",
                         "evidence": {"linear_probe_prob": p_prob},
+                    }
+
+        # ------------------------------------------------------------------
+        # Step B.5: Optional VLM 9-Category Assist Merge (for untagged / borderline photos)
+        # ------------------------------------------------------------------
+        vlm_cls_payload = signals.get("vlm_classify", {}).get("payload")
+        if isinstance(vlm_cls_payload, dict) and vlm_cls_payload.get("tags"):
+            allowed_cats = set(cats_cfg.keys())
+            vlm_tags = [str(t).strip() for t in vlm_cls_payload.get("tags", []) if str(t).strip() in allowed_cats]
+            vlm_reason = str(vlm_cls_payload.get("reason", ""))
+            for vtag in vlm_tags:
+                # Respect hard metadata & anti-trap guards even for VLM suggestions
+                if vtag == "是否手机截图" and has_camera_exif and not exif_dict.get("is_exif_marked_screenshot"):
+                    continue
+                if vtag in ("人物", "合照") and has_non_human_face_rejection and not verified_faces:
+                    continue
+                if vtag == "宠物" and any(r["winning_group"] == "G_primate" for r in gate2_reports):
+                    continue
+                if vtag not in active_tags:
+                    active_tags[vtag] = {
+                        "tag": vtag,
+                        "confidence": round(float(vlm_cls_payload.get("confidence", 0.84)), 4),
+                        "source": "vlm_assist",
+                        "evidence": {"vlm_reason": vlm_reason},
                     }
 
         # ------------------------------------------------------------------

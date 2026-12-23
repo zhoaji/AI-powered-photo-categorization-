@@ -17,7 +17,7 @@ runtime:
   nas_drop_abort_ratio: 0.50     # 若增量扫描发现文件数骤降 >50%，触发掉线熔断保护
 
 active_models:
-  embedding: "siglip2_base_fp16"       # 默认启用轻量高速 FP16 主干；可一键切为 "siglip2_so400m_fp16"
+  embedding: "siglip2_so400m_fp16"     # 高精度 400M 384x384 主干 (TensorRT FP16)；轻量备选: "siglip2_base_fp16"
   face: "scrfd_10g_fp16"
   text_det: "ppocr_v4_det_fp16"
   verifier: "ollama_vlm_verifier"
@@ -54,7 +54,7 @@ providers:
     embedding_dim: 1152
     prefer_tensorrt: true
     fp16: true
-    batch_size: 8
+    batch_size: 4
     max_seq_len: 64
     zero_shot_bias_offset: 12.0
     unload_text_tower_after_cache: true
@@ -88,8 +88,11 @@ providers:
   ollama_vlm_verifier:
     type: "ollama_vlm"
     transport: "http"
+    api_style: "ollama"          # 支持 "ollama" (/api/chat) 或 "openai" (/v1/chat/completions，兼容 llama-server)
     endpoint: "http://127.0.0.1:11434"
-    model_name: "qwen2.5vl:3b"
-    enabled: false               # 按需开启门禁 3 VLM 灰区复核；开启后 keep_alive=0s 用完即卸载
+    model_name: "qwen3-vl:4b"
+    assist_mode: "untagged_and_borderline"  # "off" | "untagged_and_borderline" | "all"
+    borderline_conf_thresh: 0.72
+    enabled: false               # 按需开启 VLM 辅助复核/9类兜底；开启后 keep_alive=0s 用完即卸载
     keep_alive: "0s"
     timeout_sec: 45
