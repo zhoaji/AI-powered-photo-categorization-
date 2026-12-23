@@ -443,3 +443,61 @@ def test_vlm_json_parser_and_9cat_assist_fusion() -> None:
     tag_map = {t["tag"]: t for t in res.predicted_tags}
     assert set(tag_map.keys()) == {"宠物", "风景"}
     assert tag_map["宠物"]["source"] == "vlm_assist"
+
+
+def test_newspaper_clipping_routed_to_document_and_food_drink_category() -> None:
+    cfg = load_config()
+    fusion = FusionEngine(cfg)
+    dummy_vec = np.ones(16, dtype=np.float32) / 4.0
+
+    # 1. Newspaper clipping with printed old halftone group photo (G_2d_media wins face crop) + OCR caption lines -> 文档!
+    clipping_emb = ScriptedEmbeddingProvider(
+        "test_emb",
+        16,
+        {
+            "printed portrait": 4.2,
+            "human face": 3.8,
+            "newspaper clipping": 1.1,
+            "archival printed page": 0.9,
+        },
+    )
+    clipping_photo = {
+        "photo_id": "clipping_01",
+        "width": 1031,
+        "height": 860,
+        "mime_type": "image/jpeg",
+        "has_camera_exif": 0,
+    }
+    clipping_signals = {
+        "face_gate1": {"payload": {"candidates": [_make_face_cand(0.005), _make_face_cand(0.004)]}},
+        "face_crop_embeddings": {"payload": {"crop_vectors": [dummy_vec.tolist(), dummy_vec.tolist()]}},
+        "text_det": {"payload": {"box_count": 5, "area_density": 0.05, "horizontal_ratio": 0.85}},
+    }
+    res_clip = fusion.fuse_photo(
+        photo_row=clipping_photo,
+        global_vec=dummy_vec,
+        signals=clipping_signals,
+        emb_prov=clipping_emb,
+    )
+    clip_tags = {t["tag"] for t in res_clip.predicted_tags}
+    assert "文档" in clip_tags
+    assert "人物" not in clip_tags
+    assert "合照" not in clip_tags
+
+    # 2. Food / latte coffee photo -> 美食/饮品!
+    food_emb = ScriptedEmbeddingProvider(
+        "test_emb",
+        16,
+        {
+            "delicious food": 4.6,
+            "cup of coffee": 4.4,
+        },
+    )
+    res_food = fusion.fuse_photo(
+        photo_row=clipping_photo,
+        global_vec=dummy_vec,
+        signals={},
+        emb_prov=food_emb,
+    )
+    food_tags = {t["tag"] for t in res_food.predicted_tags}
+    assert food_tags == {"美食/饮品"}

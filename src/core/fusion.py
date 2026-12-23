@@ -352,24 +352,39 @@ class FusionEngine:
         if ocr_boxes >= int(doc_cfg.get("min_ocr_boxes_boost", 5)) and ocr_horiz >= 0.60:
             ocr_doc_boost = 0.14 if ocr_density >= 0.03 else 0.08
 
-        doc_margin_eff = best_doc["margin"] + (ocr_doc_boost * 2.5)
+        # Printed newspaper/book-page old-photo clipping synergy:
+        # Gate 2 recognized halftone/2D printed portraits (G_2d_media) + OCR detected printed text captions!
+        has_printed_2d_faces = any(
+            "G_2d_media" in str(r.get("winning_group", "")) for r in gate2_reports
+        )
+        printed_clipping_synergy = bool(
+            has_printed_2d_faces and ocr_boxes >= 2 and ocr_horiz >= 0.50
+        )
+        clipping_conf_boost = 0.22 if printed_clipping_synergy else 0.0
+        clipping_margin_boost = 2.80 if printed_clipping_synergy else 0.0
+
+        doc_margin_eff = best_doc["margin"] + (ocr_doc_boost * 2.5) + clipping_margin_boost
+        prob_relax = 0.50 if printed_clipping_synergy else (0.75 if ocr_doc_boost > 0 else 1.0)
         is_already_pure_screenshot = (
             "是否手机截图" in active_tags and active_tags["是否手机截图"]["confidence"] >= 0.82
         )
         if (
             not is_already_pure_screenshot
-            and best_doc["best_pos_prob"] >= float(doc_cfg.get("min_sigmoid_prob", 0.14)) * (0.75 if ocr_doc_boost > 0 else 1.0)
+            and best_doc["best_pos_prob"] >= float(doc_cfg.get("min_sigmoid_prob", 0.14)) * prob_relax
             and doc_margin_eff >= float(doc_cfg.get("min_logit_margin", 0.45))
         ):
             active_tags["文档"] = {
                 "tag": "文档",
-                "confidence": round(min(0.99, best_doc["confidence"] + ocr_doc_boost), 4),
+                "confidence": round(
+                    min(0.99, best_doc["confidence"] + ocr_doc_boost + clipping_conf_boost), 4
+                ),
                 "source": "fusion",
                 "evidence": {
                     "visual_margin": best_doc["margin"],
                     "pos_prob": best_doc["best_pos_prob"],
                     "ocr_boxes": ocr_boxes,
                     "ocr_density": round(ocr_density, 4),
+                    "printed_2d_clipping_synergy": printed_clipping_synergy,
                 },
             }
 
@@ -619,6 +634,43 @@ class FusionEngine:
                         "pos_prob": tr_sc["best_pos_prob"],
                         "margin": tr_sc["margin"],
                         "matched_prompt": tr_sc["best_pos_prompt"],
+                    },
+                }
+
+        # ------------------------------------------------------------------
+        # 10. 美食/饮品 & Extensible Prompt-Driven Categories in taxonomy.yaml
+        # ------------------------------------------------------------------
+        core_handled = {
+            "是否手机截图",
+            "文档",
+            "人物",
+            "合照",
+            "宠物",
+            "植物",
+            "天空",
+            "风景",
+            "旅游照片",
+        }
+        for extra_cat, extra_cfg in cats_cfg.items():
+            if extra_cat in core_handled or not isinstance(extra_cfg, dict):
+                continue
+            pos_list = extra_cfg.get("positive_prompts")
+            if not pos_list:
+                continue
+            neg_list = extra_cfg.get("negative_prompts", [])
+            ex_sc = self._contrastive_score(emb_prov, global_vec, pos_list, neg_list)
+            if (
+                ex_sc["best_pos_prob"] >= float(extra_cfg.get("min_sigmoid_prob", 0.22))
+                and ex_sc["margin"] >= float(extra_cfg.get("min_logit_margin", 1.80))
+            ):
+                active_tags[extra_cat] = {
+                    "tag": extra_cat,
+                    "confidence": ex_sc["confidence"],
+                    "source": "fusion",
+                    "evidence": {
+                        "pos_prob": ex_sc["best_pos_prob"],
+                        "margin": ex_sc["margin"],
+                        "matched_prompt": ex_sc["best_pos_prompt"],
                     },
                 }
 

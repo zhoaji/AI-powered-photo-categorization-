@@ -1,7 +1,7 @@
 # 9 大业务类别语义体系、三道防误判门禁与跨类抑制规则配置
 # 修改本文件后无需重新跑图片 GPU 推理，调用 POST /api/v1/admin/refuse 即可秒级重算全库标签
 
-schema_version: "2.0.0"
+schema_version: "2.1.0"
 
 # ==============================================================================
 # 1. NAS 扫描忽略规则
@@ -117,12 +117,14 @@ suppression_rules:
       - "植物"
       - "天空"
       - "旅游照片"
+      - "美食/饮品"
   when_document:
     trigger_confidence: 0.76
     suppress_tags:
       - "风景"
       - "植物"
       - "天空"
+      - "美食/饮品"
     suppress_person_if_max_face_area_below: 0.05
 
 # ==============================================================================
@@ -176,10 +178,12 @@ categories:
       - "a photo of an ID card, passport page, driver license, certificate, or business card"
       - "a computer monitor or laptop screen showing a document, spreadsheet, or code"
       - "a photographed printed paper sheet, flyer, brochure, or menu with text"
+      - "a newspaper clipping, vintage newspaper article, or old book page with printed photos and text captions"
+      - "an archival printed page, magazine page, or historical document with halftone picture and printed text"
     negative_prompts:
       - "a street scene with shop signs or outdoor buildings"
       - "a mobile phone app UI screenshot"
-      - "a portrait of a person, pet, flower, or natural landscape"
+      - "a real-life camera portrait of a living person, pet animal, flower close-up, or outdoor natural scenery"
 
   人物:
     min_primary_face_area_ratio: 0.0012
@@ -199,6 +203,7 @@ categories:
       - "a scenic view of grassland, valley, waterfall, snow mountain, or desert"
       - "a night cityscape with illuminated buildings and streets"
       - "a field of blooming flowers with hills, trees, or open sky in the distance"
+      - "harbor, ferry boat on water, coastal bay, dock, or ships under blue sky"
     negative_prompts:
       - "an indoor room, bedroom, bathroom, office desk, or food plate"
       - "a paper document, receipt, contract, or mobile phone screenshot"
@@ -213,12 +218,14 @@ categories:
       - "a pet rabbit, hamster, guinea pig, or pet parrot"
       - "a cute house cat sleeping or sitting indoors"
       - "a golden retriever, corgi, shiba inu, poodle, or husky pet dog"
+      - "a large black dog, hound, mastiff, or pet dog standing outdoors on grass"
+      - "cats sitting outdoors in a yard, garden, or patio"
       - "a british shorthair, ragdoll, orange cat, or calico kitten"
       - "a small pet animal kept at home"
     negative_prompts:
       - "a wild monkey, macaque, ape, gorilla, or zoo animal"
       - "a plush stuffed toy, cartoon meme, statue, or flower"
-      - "a human person or outdoor landscape with no pets"
+      - "an empty room, building exterior, car, vehicle, or paper document"
 
   植物:
     min_sigmoid_prob: 0.22
@@ -269,3 +276,17 @@ categories:
     negative_prompts:
       - "everyday home room, office desk, pet, close-up flower, or paper invoice"
       - "ordinary studio portrait or mobile screenshot"
+
+  美食/饮品:
+    min_sigmoid_prob: 0.22
+    min_logit_margin: 1.80
+    positive_prompts:
+      - "a close-up photo of delicious food, meal, or dish on a plate or bowl"
+      - "a cup of coffee, latte art, tea, cocktail, beverage, or drink on a table"
+      - "cooked meat, sandwich, burger, noodles, rice, soup, seafood, or restaurant cuisine"
+      - "dessert, cake, pastry, bread, ice cream, snack, or fresh fruit on a plate"
+      - "dining table spread with dishes, hotpot, barbecue, or homemade meal"
+    negative_prompts:
+      - "an outdoor mountain landscape, street building, or empty room"
+      - "a pet cat, dog, animal, potted houseplant, or blooming flower garden"
+      - "a paper document, invoice, contract, or mobile phone app UI screenshot"

@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  // Icon map for known 9 business categories; any newly added category in taxonomy.yaml automatically gets 🏷️
+  // Icon map for known business categories; any newly added category in taxonomy.yaml automatically gets 🏷️
   const CATEGORY_ICONS = {
     "人物": "👤",
     "合照": "👨‍👩‍👧‍👦",
@@ -12,6 +12,7 @@
     "植物": "🌿",
     "天空": "☁️",
     "旅游照片": "✈️",
+    "美食/饮品": "🍽️",
   };
 
   const state = {

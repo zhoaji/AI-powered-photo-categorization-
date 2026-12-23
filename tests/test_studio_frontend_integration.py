@@ -65,11 +65,12 @@ def test_merged_studio_ui_and_full_workflow(tmp_path: Path) -> None:
     assert r_add.status_code == 200
     assert r_add.json()["ok"] is True
 
-    # 4. Bootstrap returns 9 dynamic categories, folder counts, and Live Photo count
+    # 4. Bootstrap returns dynamic categories (including 美食/饮品), folder counts, and Live Photo count
     r_boot = client.get("/api/v1/studio/bootstrap")
     assert r_boot.status_code == 200
     boot = r_boot.json()
-    assert len(boot["categories"]) == 9
+    assert len(boot["categories"]) == len(cfg.taxonomy["categories"])
+    assert "美食/饮品" in boot["categories"]
     assert boot["stats"]["total_photos"] == 2
     assert boot["stats"]["live_count"] == 1
     assert len(boot["folders"]) == 1
