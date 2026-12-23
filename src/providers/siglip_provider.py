@@ -133,6 +133,12 @@ class SigLIP2Provider(EmbeddingProvider):
 
     def _get_text_session_and_tokenizer(self) -> tuple[UnifiedModelSession, Any]:
         if self._tokenizer is None:
+            import os
+            import warnings
+
+            os.environ.setdefault("TRANSFORMERS_VERBOSITY", "error")
+            os.environ.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
+            warnings.filterwarnings("ignore", message=".*doesn't match a supported version.*")
             from transformers import AutoTokenizer
 
             self._tokenizer = AutoTokenizer.from_pretrained(str(self.model_dir))

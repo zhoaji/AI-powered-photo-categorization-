@@ -42,7 +42,9 @@ def test_merged_studio_ui_and_full_workflow(tmp_path: Path) -> None:
     r_index = client.get("/")
     assert r_index.status_code == 200
     assert "NAS Photo Studio" in r_index.text
+    assert "glass-panel-3d" in r_index.text
     assert client.get("/css/style.css").status_code == 200
+    assert client.get("/js/icons.js").status_code == 200
     assert client.get("/js/app.js").status_code == 200
 
     # 2. Verify filesystem browser endpoint
@@ -162,3 +164,201 @@ def test_merged_studio_ui_and_full_workflow(tmp_path: Path) -> None:
 
     assert client.post("/api/v1/studio/photos/restore", json={"photo_ids": [live_pid]}).status_code == 200
     assert client.get("/api/v1/studio/photos?trashed=false").json()["total"] == 2
+
+
+def test_location_clustering_and_studio_location_albums(tmp_path: Path) -> None:
+    from src.core.location_cluster import resolve_gps_to_place
+    from src.core.trip_cluster import compute_homes_and_trips
+
+    # 1. Verify offline reverse geocoder directly (100% offline Chinese & global gazetteer)
+    sh = resolve_gps_to_place(31.2304, 121.4737)
+    sy = resolve_gps_to_place(18.2528, 109.5119)
+    tk = resolve_gps_to_place(35.6762, 139.6503)
+    assert sh["name"] == "上海" and sh["region"] == "上海"
+    assert sy["name"] == "三亚" and sy["region"] == "海南"
+    assert tk["name"] == "东京" and tk["region"] == "日本"
+
+    # 2. Spin up Studio app and scan 3 folders:
+    #    - daily_album: 4 resident Shanghai GPS photos across 16 days + 1 unlocated screenshot
+    #    - sanya_trip: 2 Sanya GPS photos + 1 non-GPS DSLR photo in the same trip + 1 mobile screenshot during trip
+    #    - 2026_杭州旅行: 1 non-GPS scenic photo matched via folder place hint
+    cfg = load_config()
+    cfg.models["runtime"]["db_path"] = str(tmp_path / "loc_studio.db")
+    cfg.models["runtime"]["lancedb_dir"] = str(tmp_path / "lancedb")
+    cfg.models["runtime"]["work_cache_dir"] = str(tmp_path / "work")
+    cfg.models["runtime"]["thumbs_dir"] = str(tmp_path / "thumbs")
+    cfg.models["active_models"]["embedding"] = "mock_siglip_8d"
+    cfg.models["active_models"]["face"] = "dummy_face"
+    cfg.models["active_models"]["text_det"] = "dummy_text"
+    cfg.models["providers"]["mock_siglip_8d"] = {"type": "siglip2"}
+    cfg.ensure_dirs()
+
+    app = create_app(cfg)
+    reg = app.state.registry
+    reg._embedding_providers["mock_siglip_8d"] = ScriptedEmbeddingProvider(
+        "mock_siglip_8d", 8, {"scenic landscape": 4.3}
+    )
+    reg._face_providers["dummy_face"] = DummyFaceProvider("dummy_face")
+    reg._text_providers["dummy_text"] = DummyTextProvider("dummy_text")
+    client = TestClient(app)
+    db = app.state.db
+
+    daily_dir = tmp_path / "daily_album"
+    sanya_dir = tmp_path / "trip_raw"
+    hangzhou_dir = tmp_path / "2026_杭州旅行"
+    for d in (daily_dir, sanya_dir, hangzhou_dir):
+        d.mkdir()
+
+    # Create distinct images (unique RGB so blake3 hashes differ)
+    for idx in range(4):
+        Image.new("RGB", (1000, 800), (30 + idx * 15, 110, 200)).save(daily_dir / f"sh_{idx}.jpg")
+
+    Image.new("RGB", (1200, 900), (20, 180, 220)).save(sanya_dir / "sy_gps_1.jpg")
+    Image.new("RGB", (1200, 900), (25, 185, 225)).save(sanya_dir / "sy_gps_2.jpg")
+    Image.new("RGB", (1200, 900), (40, 160, 210)).save(sanya_dir / "sy_dslr_nogps.jpg")
+    Image.new("RGB", (1170, 2532), (245, 245, 245)).save(sanya_dir / "sy_phone_screen.png")
+    Image.new("RGB", (1200, 800), (60, 170, 120)).save(hangzhou_dir / "westlake.jpg")
+
+    for d in (daily_dir, sanya_dir, hangzhou_dir):
+        assert client.post("/api/v1/studio/folders", json={"path": str(d), "run_async": False}).status_code == 200
+
+    # Map filename -> photo_id
+    all_items = client.get("/api/v1/studio/photos").json()["items"]
+    by_name = {it["file_name"]: it["id"] for it in all_items}
+    assert len(by_name) == 9
+
+    # Inject realistic EXIF timestamps & GPS coordinates for home + Sanya trip session
+    sh_dates = [
+        "2026-05-01T10:00:00",
+        "2026-05-05T12:00:00",
+        "2026-05-11T15:00:00",
+        "2026-05-18T18:00:00",
+    ]
+    with db.transaction() as conn:
+        for idx, dt_str in enumerate(sh_dates):
+            conn.execute(
+                "UPDATE photos SET taken_at = ?, gps_lat = ?, gps_lon = ?, has_camera_exif = 1, "
+                "exif_json = '{\"time_source\": \"exif\"}' WHERE photo_id = ?",
+                (dt_str, 31.2304, 121.4737, by_name[f"sh_{idx}.jpg"]),
+            )
+        conn.execute(
+            "UPDATE photos SET taken_at = '2026-06-10T10:00:00', gps_lat = 18.2528, gps_lon = 109.5119, "
+            "has_camera_exif = 1, exif_json = '{\"time_source\": \"exif\"}' WHERE photo_id = ?",
+            (by_name["sy_gps_1.jpg"],),
+        )
+        conn.execute(
+            "UPDATE photos SET taken_at = '2026-06-10T15:00:00', gps_lat = 18.2550, gps_lon = 109.5150, "
+            "has_camera_exif = 1, exif_json = '{\"time_source\": \"exif\"}' WHERE photo_id = ?",
+            (by_name["sy_gps_2.jpg"],),
+        )
+        # Non-GPS DSLR photo taken right in the middle of the Sanya trip
+        conn.execute(
+            "UPDATE photos SET taken_at = '2026-06-10T12:15:00', gps_lat = NULL, gps_lon = NULL, "
+            "has_camera_exif = 1, exif_json = '{\"time_source\": \"exif\"}' WHERE photo_id = ?",
+            (by_name["sy_dslr_nogps.jpg"],),
+        )
+        # Mobile screenshot taken during the Sanya trip (must NOT pollute Sanya location album!)
+        conn.execute(
+            "UPDATE photos SET taken_at = '2026-06-10T12:30:00', gps_lat = NULL, gps_lon = NULL, has_camera_exif = 0 WHERE photo_id = ?",
+            (by_name["sy_phone_screen.png"],),
+        )
+        conn.execute(
+            "UPDATE photos SET taken_at = '2026-07-02T16:00:00', gps_lat = NULL, gps_lon = NULL, "
+            "has_camera_exif = 1, exif_json = '{\"time_source\": \"exif\"}' WHERE photo_id = ?",
+            (by_name["westlake.jpg"],),
+        )
+
+    # Mark sy_phone_screen.png as '是否手机截图'
+    assert (
+        client.post(
+            "/api/v1/studio/photos/tags/batch",
+            json={"photo_ids": [by_name["sy_phone_screen.png"]], "tag": "是否手机截图", "state": "active"},
+        ).status_code
+        == 200
+    )
+
+    # Recompute trips + re-fuse tags & locations via 0-GPU admin/refuse endpoint
+    r_refuse = client.post("/api/v1/admin/refuse")
+    assert r_refuse.status_code == 200
+
+    # 3. Verify Bootstrap & Locations summary
+    boot = client.get("/api/v1/studio/bootstrap").json()
+    locs = {loc["name"]: loc for loc in boot["locations"]}
+    assert set(locs.keys()) == {"上海", "三亚", "杭州"}
+
+    # Shanghai: 4 photos, automatically detected as resident home
+    assert locs["上海"]["photo_count"] == 4
+    assert locs["上海"]["is_home"] is True
+
+    # Sanya: 3 photos (2 GPS + 1 trip-inherited DSLR; mobile screenshot excluded!)
+    assert locs["三亚"]["photo_count"] == 3
+    assert locs["三亚"]["is_home"] is False
+    assert locs["三亚"]["region"] == "海南"
+
+    # Hangzhou: 1 photo resolved from folder name '2026_杭州旅行'
+    assert locs["杭州"]["photo_count"] == 1
+    assert boot["stats"]["located_count"] == 8
+    assert boot["stats"]["unlocated_count"] == 1
+
+    # 4. Verify filtering by location_id, unlocated=true, and keyword search by place name
+    sanya_photos = client.get(f"/api/v1/studio/photos?location_id={locs['三亚']['id']}").json()
+    assert sanya_photos["total"] == 3
+    sanya_ids = {it["id"] for it in sanya_photos["items"]}
+    assert by_name["sy_dslr_nogps.jpg"] in sanya_ids
+    assert by_name["sy_phone_screen.png"] not in sanya_ids
+
+    dslr_detail = client.get(f"/api/v1/photos/{by_name['sy_dslr_nogps.jpg']}").json()
+    assert dslr_detail["location"]["name"] == "三亚"
+    assert dslr_detail["location"]["source"] == "trip_inherit"
+
+    unlocated_photos = client.get("/api/v1/studio/photos?unlocated=true").json()
+    assert unlocated_photos["total"] == 1
+    assert unlocated_photos["items"][0]["id"] == by_name["sy_phone_screen.png"]
+
+    kw_sanya = client.get("/api/v1/studio/photos?q=三亚&search_mode=keyword").json()
+    assert kw_sanya["total"] == 3
+
+    # 5. Verify location rename, manual photo location override (survives refuse!), unlock, and merge
+    sanya_id = locs["三亚"]["id"]
+    hangzhou_id = locs["杭州"]["id"]
+    assert (
+        client.post(f"/api/v1/studio/locations/{sanya_id}/rename", json={"name": "三亚·亚龙湾"}).status_code == 200
+    )
+
+    # Manually assign westlake.jpg to '杭州·西湖' and verify it survives admin/refuse
+    assert (
+        client.post(
+            "/api/v1/studio/photos/location",
+            json={"photo_ids": [by_name["westlake.jpg"]], "location_name": "杭州·西湖"},
+        ).status_code
+        == 200
+    )
+    assert client.post("/api/v1/admin/refuse").status_code == 200
+    wl_detail = client.get(f"/api/v1/photos/{by_name['westlake.jpg']}").json()
+    assert wl_detail["location"]["name"] == "杭州·西湖"
+    assert wl_detail["location"]["is_user_override"] is True
+
+    # Merge '杭州·西湖' into '上海' just to test merge endpoint, then unlock westlake.jpg back to auto ('杭州')
+    locs_now = {loc["name"]: loc for loc in client.get("/api/v1/studio/locations").json()["locations"]}
+    assert "三亚·亚龙湾" in locs_now
+    assert (
+        client.post(
+            "/api/v1/studio/locations/merge",
+            json={"target_id": locs_now["上海"]["id"], "source_ids": [locs_now["杭州·西湖"]["id"]]},
+        ).status_code
+        == 200
+    )
+    assert client.get(f"/api/v1/photos/{by_name['westlake.jpg']}").json()["location"]["name"] == "上海"
+
+    # Unlock manual location override -> automatically restores back to '杭州' via folder hint!
+    assert (
+        client.post(
+            "/api/v1/studio/photos/location",
+            json={"photo_ids": [by_name["westlake.jpg"]], "location_name": ""},
+        ).status_code
+        == 200
+    )
+    wl_restored = client.get(f"/api/v1/photos/{by_name['westlake.jpg']}").json()
+    assert wl_restored["location"]["name"] == "杭州"
+    assert wl_restored["location"]["is_user_override"] is False
+

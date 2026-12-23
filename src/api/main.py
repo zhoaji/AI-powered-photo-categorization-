@@ -16,14 +16,17 @@ from fastapi.staticfiles import StaticFiles
 
 from src.api.schemas import (
     AddFolderRequest,
+    AssignPhotoLocationRequest,
     BatchTagPatchRequest,
     HealthResponse,
+    MergeLocationsRequest,
     MergePersonsRequest,
     PaginatedPhotosResponse,
     PhotoIdsRequest,
     PhotoSummaryDTO,
     ReanalyzeStudioRequest,
     ReindexRequest,
+    RenameLocationRequest,
     RenamePersonRequest,
     ScanRequest,
     TagDTO,
@@ -72,6 +75,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     app.state.vectors = vectors
     app.state.registry = registry
     app.state.pipeline = pipeline
+
+    # Auto-populate location clusters on startup for any photos already in SQLite
+    try:
+        pipeline.refresh_global_locations()
+    except Exception:
+        pass
 
     # ==================================================================
     # 1. Core Decoupled v1 REST API (100% Contract-Preserved)
@@ -175,6 +184,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "has_camera_exif": bool(photo["has_camera_exif"]),
             "exif": exif_obj,
             "trip_id": photo["trip_id"],
+            "location": photo.get("location"),
             "status": photo["status"],
             "is_trashed": bool(photo.get("is_trashed")),
             "is_live": is_live,
@@ -256,7 +266,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if not photo:
             raise HTTPException(status_code=404, detail="Photo not found")
         need_refuse = False
+        touched_doc_or_screen = False
         for upd in req.updates:
+            if upd.tag in ("是否手机截图", "文档"):
+                touched_doc_or_screen = True
             if upd.state == "auto":
                 db.clear_user_tag_override(photo_id, upd.tag)
                 need_refuse = True
@@ -272,6 +285,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             all_meta = [p for p in db.list_all_photos_metadata() if p["photo_id"] == photo_id]
             if all_meta:
                 pipeline._refuse_photo_rows(all_meta, app_cfg.active_models["embedding"])
+        if touched_doc_or_screen or need_refuse:
+            pipeline.refresh_global_locations()
         updated = db.get_photo(photo_id)
         assert updated is not None
         return {
@@ -350,6 +365,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "available_embedding_models": emb_models,
             "stats": db.get_studio_stats(),
             "folders": db.list_folders_with_counts(),
+            "locations": db.list_locations(),
             "persons": db.list_persons(),
             "facets": db.get_studio_facets(),
             "health": {
@@ -374,6 +390,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         date_to: str | None = Query(default=None),
         folder_id: int | None = Query(default=None),
         person_ids: str | None = Query(default=None),
+        location_id: int | None = Query(default=None),
+        unlocated: bool = Query(default=False),
         trip_id: str | None = Query(default=None),
         q: str | None = Query(default=None),
         search_mode: str = Query(default="keyword", pattern="^(keyword|semantic)$"),
@@ -412,6 +430,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             date_to=date_to,
             folder_id=folder_id,
             person_ids=pid_list,
+            location_id=location_id,
+            unlocated_only=unlocated,
             trip_id=trip_id,
             keyword_q=keyword_q,
             semantic_rank_map=semantic_rank_map,
@@ -531,6 +551,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 schema_version=app_cfg.schema_version,
                 note=req.note,
             )
+        if req.tag in ("是否手机截图", "文档"):
+            pipeline.refresh_global_locations()
         return {"ok": True, "updated": len(req.photo_ids), "tag": req.tag, "state": req.state}
 
     @app.post("/api/v1/studio/photos/trash")
@@ -585,6 +607,29 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         merged = db.merge_persons(req.target_id, req.source_ids)
         return {"ok": True, "merged": merged}
 
+    @app.get("/api/v1/studio/locations")
+    def studio_list_locations() -> dict[str, Any]:
+        return {"ok": True, "locations": db.list_locations()}
+
+    @app.post("/api/v1/studio/locations/{location_id}/rename")
+    def studio_rename_location(location_id: int, req: RenameLocationRequest) -> dict[str, Any]:
+        if not req.name.strip():
+            raise HTTPException(status_code=400, detail="地点名称不能为空")
+        db.rename_location(location_id, req.name.strip())
+        return {"ok": True}
+
+    @app.post("/api/v1/studio/locations/merge")
+    def studio_merge_locations(req: MergeLocationsRequest) -> dict[str, Any]:
+        merged = db.merge_locations(req.target_id, req.source_ids)
+        return {"ok": True, "merged": merged}
+
+    @app.post("/api/v1/studio/photos/location")
+    def studio_assign_photos_location(req: AssignPhotoLocationRequest) -> dict[str, Any]:
+        res = db.set_photos_location_manual(req.photo_ids, req.location_name)
+        if not (req.location_name or "").strip():
+            pipeline.refresh_global_locations()
+        return {"ok": True, **res, "locations": db.list_locations()}
+
     @app.get("/api/v1/studio/events")
     async def studio_sse_events() -> StreamingResponse:
         queue = pipeline.events.subscribe()
@@ -614,6 +659,15 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     # ==================================================================
     # 3. Serve Merged Photo Studio Frontend Static Assets (web/)
     # ==================================================================
+    @app.middleware("http")
+    async def _no_cache_frontend_assets(request, call_next):
+        response = await call_next(request)
+        path = request.url.path
+        if path == "/" or path.startswith("/css/") or path.startswith("/js/"):
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
     web_dir = app_cfg.project_root / "web"
     if (web_dir / "css").is_dir():
         app.mount("/css", StaticFiles(directory=str(web_dir / "css")), name="web_css")
@@ -625,7 +679,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         idx = web_dir / "index.html"
         if not idx.is_file():
             return HTMLResponse("<h1>Web UI not found</h1>", status_code=404)
-        return HTMLResponse(idx.read_text(encoding="utf-8"))
+        return HTMLResponse(
+            idx.read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},
+        )
 
     return app
 

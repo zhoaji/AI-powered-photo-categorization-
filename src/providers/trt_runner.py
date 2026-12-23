@@ -291,6 +291,12 @@ def build_trt_engine_from_onnx(
             profile.set_shape(name, raw_shape, raw_shape, raw_shape)
     config.add_optimization_profile(profile)
 
+    serialized = None
+    print(
+        f"  [TensorRT] 正在编译 Jetson GPU FP16 引擎: {onnx_path.name} -> {engine_path.name} "
+        f"(首次编译约需数分钟，完成后永久缓存，请稍候...)",
+        flush=True,
+    )
     serialized = builder.build_serialized_network(network, config)
     if serialized is None:
         raise RuntimeError(f"TensorRT failed to build engine for {onnx_path}")
@@ -299,6 +305,10 @@ def build_trt_engine_from_onnx(
     tmp_path = engine_path.with_suffix(".engine.part")
     tmp_path.write_bytes(bytes(serialized))
     tmp_path.rename(engine_path)
+    print(
+        f"  [TensorRT] 引擎编译完成: {engine_path.name} ({engine_path.stat().st_size / 1024 / 1024:.1f} MiB)",
+        flush=True,
+    )
     return engine_path
 
 
@@ -345,7 +355,10 @@ class UnifiedModelSession:
         if self._trt_sess is None:
             import onnxruntime as ort
 
+            if hasattr(ort, "set_default_logger_severity"):
+                ort.set_default_logger_severity(3)
             opts = ort.SessionOptions()
+            opts.log_severity_level = 3
             opts.intra_op_num_threads = 4
             opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
             self._ort_sess = ort.InferenceSession(

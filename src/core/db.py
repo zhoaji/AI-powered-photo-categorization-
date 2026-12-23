@@ -52,6 +52,9 @@ CREATE TABLE IF NOT EXISTS photos (
     thumb_path      TEXT,
     is_long_image   INTEGER DEFAULT 0,
     is_trashed      INTEGER DEFAULT 0,
+    location_id     INTEGER,
+    location_source TEXT,
+    location_override INTEGER DEFAULT 0,
     status          TEXT DEFAULT 'pending',
     error_msg       TEXT,
     updated_at      TEXT
@@ -92,6 +95,19 @@ CREATE TABLE IF NOT EXISTS trips (
 
 CREATE INDEX IF NOT EXISTS idx_photos_trip_id ON photos(trip_id);
 CREATE INDEX IF NOT EXISTS idx_photos_taken_at ON photos(taken_at);
+
+CREATE TABLE IF NOT EXISTS locations (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    loc_key         TEXT NOT NULL UNIQUE,
+    name            TEXT NOT NULL,
+    region          TEXT,
+    center_lat      REAL,
+    center_lon      REAL,
+    is_home         INTEGER DEFAULT 0,
+    is_user_named   INTEGER DEFAULT 0,
+    cover_photo_id  TEXT,
+    created_at      TEXT
+);
 
 CREATE TABLE IF NOT EXISTS photo_signals (
     photo_id        TEXT NOT NULL,
@@ -215,6 +231,13 @@ class PhotoDatabase:
             p_cols = {r["name"] for r in conn.execute("PRAGMA table_info(photos)").fetchall()}
             if "is_trashed" not in p_cols:
                 conn.execute("ALTER TABLE photos ADD COLUMN is_trashed INTEGER DEFAULT 0")
+            if "location_id" not in p_cols:
+                conn.execute("ALTER TABLE photos ADD COLUMN location_id INTEGER")
+            if "location_source" not in p_cols:
+                conn.execute("ALTER TABLE photos ADD COLUMN location_source TEXT")
+            if "location_override" not in p_cols:
+                conn.execute("ALTER TABLE photos ADD COLUMN location_override INTEGER DEFAULT 0")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_photos_location_id ON photos(location_id)")
             pf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(photo_files)").fetchall()}
             if "live_video_path" not in pf_cols:
                 conn.execute("ALTER TABLE photo_files ADD COLUMN live_video_path TEXT")
@@ -253,6 +276,24 @@ class PhotoDatabase:
             }
             for t in tags
         ]
+        loc_info = None
+        if data.get("location_id"):
+            lrow = conn.execute(
+                "SELECT id, name, region, center_lat, center_lon, is_home FROM locations WHERE id = ?",
+                (data["location_id"],),
+            ).fetchone()
+            if lrow:
+                loc_info = {
+                    "id": int(lrow["id"]),
+                    "name": lrow["name"],
+                    "region": lrow["region"] or "",
+                    "center_lat": lrow["center_lat"],
+                    "center_lon": lrow["center_lon"],
+                    "is_home": bool(lrow["is_home"]),
+                    "source": data.get("location_source") or "gps",
+                    "is_user_override": bool(data.get("location_override")),
+                }
+        data["location"] = loc_info
         return data
 
     def upsert_photo_and_file(
@@ -894,6 +935,281 @@ class PhotoDatabase:
             return len(src_rows)
 
     # ------------------------------------------------------------------
+    # Location Albums & Spatiotemporal Place Clustering Layer
+    # ------------------------------------------------------------------
+    def list_trips(self) -> list[dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute("SELECT * FROM trips ORDER BY start_at DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def get_all_active_tags_map(self) -> dict[str, set[str]]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT photo_id, tag FROM photo_tags WHERE state = 'active'"
+        ).fetchall()
+        out: dict[str, set[str]] = {}
+        for r in rows:
+            out.setdefault(r["photo_id"], set()).add(r["tag"])
+        return out
+
+    def apply_computed_locations(
+        self,
+        locations: list[dict[str, Any]],
+        photo_assignments: dict[str, tuple[str, str]],
+    ) -> dict[str, int]:
+        """
+        Sync auto-clustered locations into SQLite while strictly preserving:
+        - user-renamed location titles (is_user_named = 1)
+        - user-overridden photo->location assignments (location_override = 1)
+        """
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            key_to_id: dict[str, int] = {}
+            for loc in locations:
+                lkey = loc["loc_key"]
+                existing = conn.execute(
+                    "SELECT id, is_user_named FROM locations WHERE loc_key = ?", (lkey,)
+                ).fetchone()
+                if existing is None:
+                    # Also check if a location with the exact same display name already exists so same-city photos unite!
+                    by_name = conn.execute(
+                        "SELECT id, loc_key FROM locations WHERE name = ? ORDER BY id ASC LIMIT 1",
+                        (loc["name"],),
+                    ).fetchone()
+                    if by_name is not None:
+                        key_to_id[lkey] = int(by_name["id"])
+                        continue
+                    cur = conn.execute(
+                        """
+                        INSERT INTO locations (
+                            loc_key, name, region, center_lat, center_lon,
+                            is_home, is_user_named, cover_photo_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)
+                        """,
+                        (
+                            lkey,
+                            loc["name"],
+                            loc.get("region") or "",
+                            loc.get("center_lat"),
+                            loc.get("center_lon"),
+                            int(loc.get("is_home") or 0),
+                            loc.get("cover_photo_id"),
+                            now,
+                        ),
+                    )
+                    key_to_id[lkey] = int(cur.lastrowid)
+                else:
+                    lid = int(existing["id"])
+                    if existing["is_user_named"]:
+                        conn.execute(
+                            """
+                            UPDATE locations SET
+                                center_lat = COALESCE(?, center_lat),
+                                center_lon = COALESCE(?, center_lon),
+                                is_home = ?,
+                                cover_photo_id = COALESCE(cover_photo_id, ?)
+                            WHERE id = ?
+                            """,
+                            (
+                                loc.get("center_lat"),
+                                loc.get("center_lon"),
+                                int(loc.get("is_home") or 0),
+                                loc.get("cover_photo_id"),
+                                lid,
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            UPDATE locations SET
+                                name = ?,
+                                region = COALESCE(?, region),
+                                center_lat = COALESCE(?, center_lat),
+                                center_lon = COALESCE(?, center_lon),
+                                is_home = ?,
+                                cover_photo_id = COALESCE(cover_photo_id, ?)
+                            WHERE id = ?
+                            """,
+                            (
+                                loc["name"],
+                                loc.get("region") or "",
+                                loc.get("center_lat"),
+                                loc.get("center_lon"),
+                                int(loc.get("is_home") or 0),
+                                loc.get("cover_photo_id"),
+                                lid,
+                            ),
+                        )
+                    key_to_id[lkey] = lid
+
+            # Reset non-overridden photo location links before applying updated auto clusters
+            conn.execute(
+                "UPDATE photos SET location_id = NULL, location_source = NULL WHERE COALESCE(location_override, 0) = 0"
+            )
+            assigned_count = 0
+            for pid, (lkey, src) in photo_assignments.items():
+                lid = key_to_id.get(lkey)
+                if not lid:
+                    continue
+                cur = conn.execute(
+                    """
+                    UPDATE photos
+                    SET location_id = ?, location_source = ?
+                    WHERE photo_id = ? AND COALESCE(location_override, 0) = 0
+                    """,
+                    (lid, src, pid),
+                )
+                assigned_count += int(cur.rowcount)
+
+            return {"locations_total": len(key_to_id), "photos_assigned": assigned_count}
+
+    def list_locations(self) -> list[dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT loc.id,
+                   loc.name,
+                   loc.region,
+                   loc.center_lat,
+                   loc.center_lon,
+                   loc.is_home,
+                   loc.is_user_named,
+                   COALESCE(
+                       (SELECT p2.photo_id FROM photos p2
+                        WHERE p2.photo_id = loc.cover_photo_id
+                          AND p2.location_id = loc.id
+                          AND COALESCE(p2.is_trashed, 0) = 0
+                          AND EXISTS (SELECT 1 FROM photo_files f2 WHERE f2.photo_id = p2.photo_id AND f2.is_missing = 0)),
+                       (SELECT p3.photo_id FROM photos p3
+                        WHERE p3.location_id = loc.id
+                          AND COALESCE(p3.is_trashed, 0) = 0
+                          AND EXISTS (SELECT 1 FROM photo_files f3 WHERE f3.photo_id = p3.photo_id AND f3.is_missing = 0)
+                        ORDER BY COALESCE(p3.taken_at, p3.updated_at) DESC LIMIT 1)
+                   ) AS active_cover_pid,
+                   COUNT(DISTINCT p.photo_id) AS photo_count
+            FROM locations loc
+            JOIN photos p ON p.location_id = loc.id
+            WHERE COALESCE(p.is_trashed, 0) = 0
+              AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.photo_id AND f.is_missing = 0)
+            GROUP BY loc.id
+            HAVING photo_count > 0
+            ORDER BY photo_count DESC, loc.is_home DESC, loc.id ASC
+            """
+        ).fetchall()
+        return [
+            {
+                "id": int(r["id"]),
+                "name": r["name"],
+                "region": r["region"] or "",
+                "center_lat": r["center_lat"],
+                "center_lon": r["center_lon"],
+                "is_home": bool(r["is_home"]),
+                "is_user_named": bool(r["is_user_named"]),
+                "photo_count": int(r["photo_count"]),
+                "cover_photo_id": r["active_cover_pid"],
+                "cover_thumbnail_url": (
+                    f"/api/v1/photos/{r['active_cover_pid']}/thumbnail"
+                    if r["active_cover_pid"]
+                    else None
+                ),
+            }
+            for r in rows
+        ]
+
+    def rename_location(self, location_id: int, new_name: str) -> None:
+        clean = new_name.strip()
+        if not clean:
+            raise ValueError("Location name cannot be empty")
+        with self.transaction() as conn:
+            conn.execute(
+                "UPDATE locations SET name = ?, is_user_named = 1 WHERE id = ?",
+                (clean, location_id),
+            )
+
+    def merge_locations(self, target_id: int, source_ids: list[int]) -> int:
+        clean_sources = [int(sid) for sid in source_ids if int(sid) != int(target_id)]
+        if not clean_sources:
+            return 0
+        placeholders = ",".join("?" for _ in clean_sources)
+        with self.transaction() as conn:
+            target = conn.execute(
+                "SELECT id FROM locations WHERE id = ?", (target_id,)
+            ).fetchone()
+            if not target:
+                raise ValueError(f"Target location {target_id} not found")
+            conn.execute(
+                f"""
+                UPDATE photos
+                SET location_id = ?, location_override = 1, location_source = 'user'
+                WHERE location_id IN ({placeholders})
+                """,
+                [target_id, *clean_sources],
+            )
+            cur = conn.execute(
+                f"DELETE FROM locations WHERE id IN ({placeholders})",
+                clean_sources,
+            )
+            return int(cur.rowcount)
+
+    def set_photos_location_manual(
+        self, photo_ids: list[str], location_name: str | None
+    ) -> dict[str, Any]:
+        """
+        Manually assign/lock photos to an existing or newly created location name,
+        or pass empty string / None to unlock back to automatic GPS/Trip inference.
+        """
+        if not photo_ids:
+            return {"updated": 0, "location_id": None, "location_name": None}
+        clean = (location_name or "").strip()
+        placeholders = ",".join("?" for _ in photo_ids)
+        now = utc_now_iso()
+
+        with self.transaction() as conn:
+            if not clean:
+                cur = conn.execute(
+                    f"""
+                    UPDATE photos
+                    SET location_id = NULL, location_source = NULL, location_override = 0, updated_at = ?
+                    WHERE photo_id IN ({placeholders})
+                    """,
+                    [now, *photo_ids],
+                )
+                return {"updated": int(cur.rowcount), "location_id": None, "location_name": None}
+
+            row = conn.execute(
+                "SELECT id, name FROM locations WHERE name = ? ORDER BY id ASC LIMIT 1",
+                (clean,),
+            ).fetchone()
+            if row is not None:
+                lid = int(row["id"])
+            else:
+                lkey = f"user:{clean}"
+                cur_ins = conn.execute(
+                    """
+                    INSERT INTO locations (
+                        loc_key, name, region, is_home, is_user_named, cover_photo_id, created_at
+                    ) VALUES (?, ?, '自定义地点', 0, 1, ?, ?)
+                    ON CONFLICT(loc_key) DO UPDATE SET name = excluded.name, is_user_named = 1
+                    """,
+                    (lkey, clean, photo_ids[0], now),
+                )
+                if cur_ins.lastrowid:
+                    lid = int(cur_ins.lastrowid)
+                else:
+                    r2 = conn.execute("SELECT id FROM locations WHERE loc_key = ?", (lkey,)).fetchone()
+                    lid = int(r2["id"])
+
+            cur = conn.execute(
+                f"""
+                UPDATE photos
+                SET location_id = ?, location_source = 'user', location_override = 1, updated_at = ?
+                WHERE photo_id IN ({placeholders})
+                """,
+                [lid, now, *photo_ids],
+            )
+            return {"updated": int(cur.rowcount), "location_id": lid, "location_name": clean}
+
+    # ------------------------------------------------------------------
     # Safe Trash / Restore / Remove Layer (NAS Read-Only Safe!)
     # ------------------------------------------------------------------
     def set_photos_trashed(self, photo_ids: list[str], trashed: bool) -> int:
@@ -1107,6 +1423,18 @@ class PhotoDatabase:
         trip_row = conn.execute("SELECT COUNT(*) AS cnt FROM trips").fetchone()
         trip_count = int(trip_row["cnt"] or 0) if trip_row else 0
 
+        located_row = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt
+            FROM photos p
+            WHERE COALESCE(p.is_trashed, 0) = 0
+              AND p.location_id IS NOT NULL
+              AND EXISTS (SELECT 1 FROM photo_files pf WHERE pf.photo_id = p.photo_id AND pf.is_missing = 0)
+            """
+        ).fetchone()
+        located_count = int(located_row["cnt"] or 0) if located_row else 0
+        unlocated_count = max(0, total_photos - located_count)
+
         return {
             "total_photos": total_photos,
             "total_bytes": total_bytes,
@@ -1118,6 +1446,8 @@ class PhotoDatabase:
             "indexed_count": indexed_count,
             "pending_count": pending_count,
             "trip_count": trip_count,
+            "located_count": located_count,
+            "unlocated_count": unlocated_count,
             "categories": self.get_tag_statistics(),
         }
 
@@ -1175,6 +1505,8 @@ class PhotoDatabase:
         date_to: str | None = None,
         folder_id: int | None = None,
         person_ids: list[int] | None = None,
+        location_id: int | None = None,
+        unlocated_only: bool = False,
         trip_id: str | None = None,
         keyword_q: str | None = None,
         semantic_rank_map: dict[str, float] | None = None,
@@ -1254,6 +1586,12 @@ class PhotoDatabase:
             clauses.append("p.trip_id = ?")
             params.append(trip_id)
 
+        if unlocated_only:
+            clauses.append("p.location_id IS NULL")
+        elif location_id is not None and location_id > 0:
+            clauses.append("p.location_id = ?")
+            params.append(int(location_id))
+
         if orientation == "landscape":
             clauses.append("p.width > p.height")
         elif orientation == "portrait":
@@ -1286,9 +1624,12 @@ class PhotoDatabase:
             f"""
             SELECT p.photo_id, p.width, p.height, p.mime_type, p.taken_at,
                    p.gps_lat, p.gps_lon, p.has_camera_exif, p.exif_json,
-                   p.trip_id, p.status, p.updated_at,
+                   p.trip_id, p.location_id, p.location_source, COALESCE(p.location_override, 0) AS location_override,
+                   loc.name AS location_name, loc.region AS location_region, COALESCE(loc.is_home, 0) AS location_is_home,
+                   p.status, p.updated_at,
                    (SELECT COUNT(*) FROM photo_faces pfc WHERE pfc.photo_id = p.photo_id) AS clustered_face_count
             FROM photos p
+            LEFT JOIN locations loc ON loc.id = p.location_id
             WHERE {where_sql}
             LIMIT ?
             """,
@@ -1392,6 +1733,8 @@ class PhotoDatabase:
                         str(primary_f.get("folder_hint") or ""),
                         str(r["taken_at"] or ""),
                         str(r["trip_id"] or ""),
+                        str(r["location_name"] or ""),
+                        str(r["location_region"] or ""),
                         exif_str,
                         " ".join(t["tag"] for t in p_tags),
                         " ".join(pe["name"] for pe in p_persons),
@@ -1417,6 +1760,12 @@ class PhotoDatabase:
                     "gps_lat": r["gps_lat"],
                     "gps_lon": r["gps_lon"],
                     "trip_id": r["trip_id"],
+                    "location_id": int(r["location_id"]) if r["location_id"] else None,
+                    "location_name": r["location_name"] or "",
+                    "location_region": r["location_region"] or "",
+                    "location_source": r["location_source"] or "",
+                    "location_override": bool(r["location_override"]),
+                    "location_is_home": bool(r["location_is_home"]),
                     "file_name": fname,
                     "file_ext": fext,
                     "file_path": primary_f["file_path"],

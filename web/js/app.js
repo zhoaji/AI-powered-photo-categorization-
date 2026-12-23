@@ -1,36 +1,26 @@
 (() => {
   "use strict";
 
-  // Icon map for known business categories; any newly added category in taxonomy.yaml automatically gets 🏷️
-  const CATEGORY_ICONS = {
-    "人物": "👤",
-    "合照": "👨‍👩‍👧‍👦",
-    "是否手机截图": "📱",
-    "文档": "📄",
-    "风景": "🏞️",
-    "宠物": "🐾",
-    "植物": "🌿",
-    "天空": "☁️",
-    "旅游照片": "✈️",
-    "美食/饮品": "🍽️",
-  };
+  const Icons = window.StudioIcons;
 
   const state = {
     categories: [],
     availableEmbeddingModels: [],
     stats: null,
     folders: [],
+    locations: [],
     persons: [],
     facets: null,
     health: null,
     activeJob: null,
 
     // Navigation & multi-tag filter state
-    navMode: "all", // all | live | heic | raw | untagged | trash | category | folder | person
+    navMode: "all", // all | live | heic | raw | untagged | trash | category | folder | person | location | unlocated
     selectedTags: [],
     multiTagMode: false,
     tagMatchMode: "all", // all (AND) | any (OR)
     activeFolderId: 0,
+    activeLocationId: 0,
     selectedPersonIds: [],
     multiPersonMode: false,
     activeTripId: "",
@@ -52,7 +42,7 @@
     totalCount: 0,
     totalBytes: 0,
 
-    // Multi-selection state (stores blake3 photo_id strings!)
+    // Multi-selection state (stores blake3 photo_id strings)
     selectedIds: new Set(),
     lastClickedIndex: -1,
 
@@ -62,7 +52,7 @@
     virtualRows: [],
     rowOffsets: [],
     totalCanvasHeight: 0,
-    tileLayoutMap: new Map(), // photoId (string) -> { top, left, size, index }
+    tileLayoutMap: new Map(), // photoId -> { top, left, size, index }
     mountedRows: new Map(),   // rowIndex -> DOM element
 
     // Lightbox state
@@ -75,8 +65,10 @@
     fsCurrentPath: "",
     fsParentPath: "",
 
-    // Merge persons modal
+    // Merge & Location modals
     mergeSelectedIds: [],
+    mergeLocationIds: [],
+    assignLocationTargetIds: [],
   };
 
   const $ = (sel) => document.querySelector(sel);
@@ -85,6 +77,9 @@
     tagHintBar: $("#tag-hint-bar"),
     btnToggleMultiTag: $("#btn-toggle-multi-tag"),
     btnToggleTagMatch: $("#btn-toggle-tag-match"),
+    locationsGrid: $("#locations-grid"),
+    btnUnlocatedPhotos: $("#btn-unlocated-photos"),
+    btnMergeLocations: $("#btn-merge-locations"),
     personsGrid: $("#persons-grid"),
     personHintBar: $("#person-hint-bar"),
     foldersList: $("#folders-list"),
@@ -116,6 +111,7 @@
     emptyState: $("#empty-state"),
     emptyTitle: $("#empty-title"),
     emptyDesc: $("#empty-desc"),
+    emptyGuideSteps: $("#empty-guide-steps"),
     selectionDock: $("#selection-dock"),
     selectedCountBadge: $("#selected-count-badge"),
     selectedSizeText: $("#selected-size-text"),
@@ -136,7 +132,9 @@
     lbRejectedBlock: $("#lb-rejected-block"),
     lbRejectedTags: $("#lb-rejected-tags"),
     lbEvidence: $("#lb-evidence"),
+    lbLocationBox: $("#lb-location-box"),
     lbPersons: $("#lb-persons"),
+    lbExifSummary: $("#lb-exif-summary"),
     lbExifList: $("#lb-exif-list"),
     lbInspector: $("#lightbox-inspector"),
     folderModal: $("#folder-modal"),
@@ -149,21 +147,25 @@
     reindexModelSelect: $("#reindex-model-select"),
     mergeModal: $("#merge-modal"),
     mergePersonsGrid: $("#merge-persons-grid"),
+    mergeLocationModal: $("#merge-location-modal"),
+    mergeLocationsGrid: $("#merge-locations-grid"),
+    assignLocationModal: $("#assign-location-modal"),
+    assignLocationTitle: $("#assign-location-title"),
+    assignLocationDesc: $("#assign-location-desc"),
+    assignLocationInput: $("#assign-location-input"),
+    existingLocationsPicksWrap: $("#existing-locations-picks-wrap"),
+    existingLocationsPicks: $("#existing-locations-picks"),
     toastContainer: $("#toast-container"),
   };
 
   let jobPollTimer = null;
 
-  function toast(msg, duration = 3200) {
+  function toast(msg, duration = 2800) {
     const div = document.createElement("div");
     div.className = "toast";
     div.textContent = msg;
     el.toastContainer.appendChild(div);
     setTimeout(() => div.remove(), duration);
-  }
-
-  function catIcon(name) {
-    return CATEGORY_ICONS[name] || "🏷️";
   }
 
   function formatBytes(bytes) {
@@ -192,8 +194,9 @@
     return data;
   }
 
-  // ==================== 初始化与元数据刷新 ====================
+  // ==================== 初始化 ====================
   async function init() {
+    Icons.hydrate();
     bindEvents();
     await refreshBootstrap();
     await loadPhotos();
@@ -202,12 +205,12 @@
 
   function populateDynamicSelects() {
     const optsHtml = state.categories
-      .map((name) => `<option value="${escapeHtml(name)}">${catIcon(name)} ${escapeHtml(name)}</option>`)
+      .map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(Icons.catLabel(name))}</option>`)
       .join("");
 
-    el.batchAddTagSelect.innerHTML = `<option value="">+ 批量添加锁定标签...</option>` + optsHtml;
-    el.batchRejectTagSelect.innerHTML = `<option value="">🚫 批量永久排除误标...</option>` + optsHtml;
-    el.lbAddTagSelect.innerHTML = `<option value="">+ 手动补充并锁定标签...</option>` + optsHtml;
+    el.batchAddTagSelect.innerHTML = `<option value="">+ 添加标签…</option>` + optsHtml;
+    el.batchRejectTagSelect.innerHTML = `<option value="">排除误标…</option>` + optsHtml;
+    el.lbAddTagSelect.innerHTML = `<option value="">+ 添加标签…</option>` + optsHtml;
 
     const activeEmb = state.health?.models_runtime?.active_models?.embedding || "";
     if (state.availableEmbeddingModels.length) {
@@ -215,7 +218,7 @@
         .map(
           (mid) =>
             `<option value="${escapeHtml(mid)}" ${mid === activeEmb ? "selected" : ""}>${escapeHtml(mid)}${
-              mid === activeEmb ? " (当前生效)" : ""
+              mid === activeEmb ? " (当前)" : ""
             }</option>`
         )
         .join("");
@@ -229,6 +232,7 @@
       state.availableEmbeddingModels = data.available_embedding_models || [];
       state.stats = data.stats;
       state.folders = data.folders || [];
+      state.locations = data.locations || [];
       state.persons = data.persons || [];
       state.facets = data.facets;
       state.health = data.health;
@@ -270,6 +274,7 @@
     }
   }
 
+  // ==================== 左侧导航渲染 ====================
   function renderSidebar() {
     const st = state.stats || {
       total_photos: 0,
@@ -278,6 +283,7 @@
       heic_count: 0,
       raw_count: 0,
       untagged_count: 0,
+      unlocated_count: 0,
       trashed_count: 0,
       categories: {},
     };
@@ -294,31 +300,32 @@
       btn.classList.toggle("active", btn.dataset.nav === state.navMode);
     });
 
-    // Multi-tag combination toggle UI
+    // 多标签模式提示
     el.btnToggleMultiTag.classList.toggle("active", state.multiTagMode);
     el.btnToggleTagMatch.classList.toggle("hidden", !state.multiTagMode);
-    el.btnToggleTagMatch.textContent = state.tagMatchMode === "all" ? "交集 AND" : "并集 OR";
+    el.btnToggleTagMatch.textContent = state.tagMatchMode === "all" ? "交集" : "并集";
     el.btnToggleTagMatch.classList.toggle("active", state.tagMatchMode === "all");
 
     if (state.multiTagMode) {
       el.tagHintBar.classList.remove("hidden");
       el.tagHintBar.textContent =
         state.selectedTags.length > 0
-          ? `已选 ${state.selectedTags.length} 个标签 (${state.tagMatchMode === "all" ? "同时满足" : "满足任一"})`
-          : "组合筛选模式：依次点击多个分类标签（如：旅游照片 + 合照）";
+          ? `已选 ${state.selectedTags.length} 项 · ${state.tagMatchMode === "all" ? "同时满足" : "满足任一"}`
+          : "依次点选多个分类组合筛选";
     } else {
       el.tagHintBar.classList.add("hidden");
     }
 
-    // Dynamic 9+ Categories list
+    // 智能分类列表 (现代矢量图标 + 精简短标签)
     el.categoryNavList.innerHTML = state.categories
       .map((name) => {
         const cnt = (st.categories && st.categories[name]) || 0;
         const isAct = state.navMode === "category" && state.selectedTags.includes(name);
+        const tone = Icons.catTone(name);
         return `
           <button class="nav-item ${isAct ? "active" : ""}" data-cat="${escapeHtml(name)}">
-            <span class="nav-icon">${catIcon(name)}</span>
-            <span class="nav-label">${escapeHtml(name)}</span>
+            <span class="nav-icon tone-${tone}">${Icons.catSvg(name, 15)}</span>
+            <span class="nav-label">${escapeHtml(Icons.catLabel(name))}</span>
             <span class="nav-badge">${cnt}</span>
           </button>
         `;
@@ -330,6 +337,7 @@
         const cat = btn.dataset.cat;
         state.navMode = "category";
         state.activeFolderId = 0;
+        state.activeLocationId = 0;
         state.selectedPersonIds = [];
         state.activeTripId = "";
 
@@ -348,20 +356,99 @@
       });
     });
 
-    // Persons avatar wall
+    // 拍摄地点卡片
+    const unlocatedCnt = st.unlocated_count || 0;
+    el.btnUnlocatedPhotos.classList.toggle("active", state.navMode === "unlocated");
+    el.btnUnlocatedPhotos.textContent = unlocatedCnt > 0 ? `未记录 ${unlocatedCnt}` : "未记录";
+
+    if (!state.locations.length) {
+      el.locationsGrid.innerHTML = `<div class="empty-mini">尚无地点记录</div>`;
+    } else {
+      el.locationsGrid.innerHTML = state.locations
+        .map((loc) => {
+          const active = state.navMode === "location" && state.activeLocationId === loc.id;
+          const coverSrc = loc.cover_photo_id
+            ? `/api/v1/photos/${encodeURIComponent(loc.cover_photo_id)}/thumbnail`
+            : "";
+          const iconSvg = Icons.svg(loc.is_home ? "home" : "mapPin", 13);
+          const subParts = [];
+          if (loc.is_home) subParts.push("常驻地");
+          if (loc.region && loc.region !== loc.name) subParts.push(loc.region);
+          const subText = subParts.join(" · ") || "地点相册";
+          return `
+            <div class="location-card ${active ? "active" : ""}" data-lid="${loc.id}">
+              <div class="location-thumb">
+                ${coverSrc ? `<img src="${coverSrc}" loading="lazy" alt="${escapeHtml(loc.name)}" />` : iconSvg}
+              </div>
+              <div class="location-info">
+                <div class="location-title" title="${escapeHtml(loc.name)}">
+                  ${iconSvg}
+                  <span>${escapeHtml(loc.name)}</span>
+                </div>
+                <div class="location-sub">${escapeHtml(subText)}</div>
+              </div>
+              <div class="location-right">
+                <button class="location-edit-btn" data-loc-rename="${loc.id}" data-loc-name="${escapeHtml(loc.name)}" title="重命名">
+                  ${Icons.svg("edit", 11)}
+                </button>
+                <span class="location-count">${loc.photo_count}</span>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+
+      el.locationsGrid.querySelectorAll(".location-card").forEach((card) => {
+        card.addEventListener("click", (e) => {
+          if (e.target.closest(".location-edit-btn")) return;
+          state.navMode = "location";
+          state.activeLocationId = Number(card.dataset.lid);
+          state.selectedTags = [];
+          state.activeFolderId = 0;
+          state.selectedPersonIds = [];
+          clearSelection();
+          renderSidebar();
+          loadPhotos();
+        });
+      });
+
+      el.locationsGrid.querySelectorAll(".location-edit-btn").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const lid = Number(btn.dataset.locRename);
+          const oldName = btn.dataset.locName;
+          const newName = window.prompt("重命名地点相册：", oldName);
+          if (newName && newName.trim() && newName.trim() !== oldName) {
+            try {
+              await api(`/api/v1/studio/locations/${lid}/rename`, {
+                method: "POST",
+                body: { name: newName.trim() },
+              });
+              toast(`已重命名为「${newName.trim()}」`);
+              await refreshBootstrap();
+              await loadPhotos(false);
+            } catch (err) {
+              toast(err.message);
+            }
+          }
+        });
+      });
+    }
+
+    // 人物头像墙
     $("#btn-toggle-multi-person").classList.toggle("active", state.multiPersonMode);
     if (state.multiPersonMode) {
       el.personHintBar.classList.remove("hidden");
       el.personHintBar.textContent =
         state.selectedPersonIds.length > 0
-          ? `已选 ${state.selectedPersonIds.length} 人同框检索（再次点击头像可取消）`
-          : "多人同框模式：依次点击 2 个或更多头像查找他们的合照";
+          ? `已选 ${state.selectedPersonIds.length} 人同框`
+          : "点选多个头像筛选同框合照";
     } else {
       el.personHintBar.classList.add("hidden");
     }
 
     if (!state.persons.length) {
-      el.personsGrid.innerHTML = `<div class="empty-mini">分析真实人物照片后自动生成头像墙</div>`;
+      el.personsGrid.innerHTML = `<div class="empty-mini">尚无人物聚类</div>`;
     } else {
       el.personsGrid.innerHTML = state.persons
         .map((p) => {
@@ -369,7 +456,9 @@
           const avSrc = p.avatar_face_id ? `/api/v1/faces/${p.avatar_face_id}/avatar` : "";
           return `
             <div class="person-card ${active ? "active" : ""}" data-pid="${p.id}">
-              <button class="person-edit-btn" data-rename="${p.id}" data-name="${escapeHtml(p.name)}" title="重命名人物">✎</button>
+              <button class="person-edit-btn" data-rename="${p.id}" data-name="${escapeHtml(p.name)}" title="重命名">
+                ${Icons.svg("edit", 10)}
+              </button>
               <div class="person-avatar-wrap">
                 ${avSrc ? `<img src="${avSrc}" loading="lazy" alt="${escapeHtml(p.name)}" />` : ""}
               </div>
@@ -387,6 +476,7 @@
           state.navMode = "person";
           state.selectedTags = [];
           state.activeFolderId = 0;
+          state.activeLocationId = 0;
 
           if (state.multiPersonMode || e.ctrlKey || e.metaKey) {
             const idx = state.selectedPersonIds.indexOf(pid);
@@ -407,7 +497,7 @@
           e.stopPropagation();
           const pid = Number(btn.dataset.rename);
           const oldName = btn.dataset.name;
-          const newName = window.prompt("输入该人物的姓名或称呼（如：妈妈、小明）：", oldName);
+          const newName = window.prompt("重命名人物：", oldName);
           if (newName && newName.trim() && newName.trim() !== oldName) {
             try {
               await api(`/api/v1/studio/persons/${pid}/rename`, {
@@ -425,23 +515,23 @@
       });
     }
 
-    // Folders list
+    // 存储源目录
     if (!state.folders.length) {
-      el.foldersList.innerHTML = `<div class="empty-mini">点击右上角「+ 添加目录」导入照片</div>`;
+      el.foldersList.innerHTML = `<div class="empty-mini">点击「+ 导入」添加目录</div>`;
     } else {
       el.foldersList.innerHTML = state.folders
         .map((f) => {
           const active = state.navMode === "folder" && state.activeFolderId === f.id;
           return `
             <div class="folder-row ${active ? "active" : ""}" data-fid="${f.id}">
-              <span>📁</span>
+              <span class="folder-icon-wrap">${Icons.svg("folder", 15)}</span>
               <div class="folder-meta">
                 <div class="folder-name" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</div>
-                <div class="folder-sub">${f.analyzed_count}/${f.photo_count} 已索引 · ${escapeHtml(f.path)}</div>
+                <div class="folder-sub">${f.analyzed_count}/${f.photo_count} 张 · ${escapeHtml(f.path)}</div>
               </div>
               <div class="folder-actions">
-                <button class="mini-icon-btn" data-scan="${f.id}" title="增量扫描新照片（已有哈希与人工标签自动保留）">🔄</button>
-                <button class="mini-icon-btn" data-rm="${f.id}" title="从图库移除此文件夹（绝不删除磁盘原文件）">✕</button>
+                <button class="mini-icon-btn" data-scan="${f.id}" title="增量扫描">${Icons.svg("refresh", 12)}</button>
+                <button class="mini-icon-btn" data-rm="${f.id}" title="移除目录记录">${Icons.svg("close", 12)}</button>
               </div>
             </div>
           `;
@@ -453,6 +543,7 @@
           if (e.target.closest(".mini-icon-btn")) return;
           state.navMode = "folder";
           state.activeFolderId = Number(row.dataset.fid);
+          state.activeLocationId = 0;
           state.selectedTags = [];
           state.selectedPersonIds = [];
           clearSelection();
@@ -465,7 +556,7 @@
         btn.addEventListener("click", async (e) => {
           e.stopPropagation();
           const fid = Number(btn.dataset.scan);
-          toast("已提交两阶段增量扫描（blake3 去重，仅新图跑 GPU）...");
+          toast("已启动增量扫描…");
           try {
             await api(`/api/v1/studio/folders/${fid}/scan`, { method: "POST" });
             await refreshBootstrap();
@@ -479,9 +570,7 @@
         btn.addEventListener("click", async (e) => {
           e.stopPropagation();
           const fid = Number(btn.dataset.rm);
-          if (!window.confirm("确定从图库列表移除此文件夹吗？（不会触碰硬盘上的任何原照片，且历史标签记忆仍会保留）")) {
-            return;
-          }
+          if (!window.confirm("从图库移除此目录记录？（不会删除磁盘原文件）")) return;
           try {
             await api(`/api/v1/studio/folders/${fid}`, { method: "DELETE" });
             if (state.activeFolderId === fid) {
@@ -498,22 +587,21 @@
     }
   }
 
+  // ==================== 分层筛选胶囊渲染 ====================
   function renderFacets() {
     const fc = state.facets;
     if (!fc) return;
 
-    // Travel Trip Sessions
     const tripsContainer = $("#facet-trips");
     if (!fc.trips || !fc.trips.length) {
-      $("#facets-trips-row").classList.add("hidden");
+      tripsContainer.innerHTML = `<span class="empty-mini">导入含 GPS 照片后自动聚合行程</span>`;
     } else {
-      $("#facets-trips-row").classList.remove("hidden");
       tripsContainer.innerHTML = fc.trips
         .map((tr) => {
           const act = state.activeTripId === tr.trip_id;
           const dateSpan = `${(tr.start_at || "").slice(0, 10)} ~ ${(tr.end_at || "").slice(5, 10)}`;
-          const dist = tr.dist_from_home_km ? `离常驻地 ${Math.round(tr.dist_from_home_km)}km` : "";
-          return `<button class="facet-pill ${act ? "active" : ""}" data-trip="${escapeHtml(tr.trip_id)}">✈️ ${escapeHtml(dateSpan)} · ${escapeHtml(dist)} (${tr.photo_count}张)</button>`;
+          const dist = tr.dist_from_home_km ? ` · ${Math.round(tr.dist_from_home_km)}km` : "";
+          return `<button class="facet-pill ${act ? "active" : ""}" data-trip="${escapeHtml(tr.trip_id)}">${Icons.svg("plane", 12)} <span>${escapeHtml(dateSpan)}${escapeHtml(dist)} (${tr.photo_count})</span></button>`;
         })
         .join("");
       tripsContainer.querySelectorAll(".facet-pill").forEach((b) => {
@@ -525,16 +613,14 @@
       });
     }
 
-    // Cameras
     const camContainer = $("#facet-cameras");
     if (!fc.cameras || !fc.cameras.length) {
-      $("#facets-cameras-row").classList.add("hidden");
+      camContainer.innerHTML = `<span class="empty-mini">暂无设备记录</span>`;
     } else {
-      $("#facets-cameras-row").classList.remove("hidden");
       camContainer.innerHTML = fc.cameras
         .map((c) => {
           const act = state.searchMode === "keyword" && state.searchQ.toLowerCase().includes(c.model.toLowerCase());
-          return `<button class="facet-pill ${act ? "active" : ""}" data-kw="${escapeHtml(c.model)}">📷 ${escapeHtml(c.model)} (${c.count})</button>`;
+          return `<button class="facet-pill ${act ? "active" : ""}" data-kw="${escapeHtml(c.model)}">${Icons.svg("camera", 12)} <span>${escapeHtml(c.model)} (${c.count})</span></button>`;
         })
         .join("");
       camContainer.querySelectorAll(".facet-pill").forEach((b) => {
@@ -545,16 +631,14 @@
       });
     }
 
-    // Tags pills (supports toggling multi-tag combination directly!)
     const tagContainer = $("#facet-tags");
     if (!fc.top_tags || !fc.top_tags.length) {
-      $("#facets-tags-row").classList.add("hidden");
+      tagContainer.innerHTML = `<span class="empty-mini">暂无标签数据</span>`;
     } else {
-      $("#facets-tags-row").classList.remove("hidden");
       tagContainer.innerHTML = fc.top_tags
         .map((t) => {
           const act = state.navMode === "category" && state.selectedTags.includes(t.tag);
-          return `<button class="facet-pill ${act ? "active" : ""}" data-tag="${escapeHtml(t.tag)}">${catIcon(t.tag)} ${escapeHtml(t.tag)} (${t.count})</button>`;
+          return `<button class="facet-pill ${act ? "active" : ""}" data-tag="${escapeHtml(t.tag)}">${Icons.catSvg(t.tag, 12)} <span>${escapeHtml(Icons.catLabel(t.tag))} (${t.count})</span></button>`;
         })
         .join("");
       tagContainer.querySelectorAll(".facet-pill").forEach((b) => {
@@ -590,13 +674,10 @@
     state.searchMode = mode;
     el.btnModeKeyword.classList.toggle("active", mode === "keyword");
     el.btnModeSemantic.classList.toggle("active", mode === "semantic");
-    if (mode === "semantic") {
-      el.searchInput.placeholder =
-        "SigLIP 2 自然语言语义搜图：如 \"a tabby cat\"、\"sunset over mountain lake\"、\"paper invoice\"...";
-    } else {
-      el.searchInput.placeholder =
-        "数据库检索：输入标签、人物名、相机型号、文件夹、日期 (支持多词空格组合)...";
-    }
+    el.searchInput.placeholder =
+      mode === "semantic"
+        ? "描述画面搜图，如 sunset lake、a tabby cat、发票…"
+        : "搜索地点、人物、标签、设备或日期…";
     if (reload && state.searchQ.trim()) {
       loadPhotos();
     }
@@ -606,35 +687,37 @@
     const rt = state.health?.models_runtime || {};
     const mem = state.health?.unified_memory || {};
     const activeEmb = rt.active_models?.embedding || "siglip2_base_fp16";
-    const loadedBackends = rt.loaded_embedding_models || {};
-    const backendTag = loadedBackends[activeEmb] || "就绪 (按需唤醒)";
-    const memText =
-      mem.MemAvailable && mem.MemTotal
-        ? `统一内存余量 ${mem.MemAvailable} / ${mem.MemTotal} GiB`
-        : "单 CUDA Context 引擎就绪";
+    const memShort =
+      mem.MemAvailable && mem.MemTotal ? `${mem.MemAvailable} / ${mem.MemTotal} GiB` : "就绪";
+
+    const metricModelEl = $("#metric-active-model");
+    const metricMemEl = $("#metric-memory");
+    if (metricModelEl) metricModelEl.textContent = activeEmb;
+    if (metricMemEl) metricMemEl.textContent = memShort;
 
     const job = state.activeJob;
     if (job && job.status === "running") {
       el.modelDot.className = "status-dot loading";
-      el.modelStatusText.textContent = `${activeEmb} · 正在执行 ${job.job_type}`;
       const tot = job.total_items || 0;
       const cur = job.processed_items || 0;
-      el.queueStatusText.textContent =
-        tot > 0 ? `GPU 批处理进度 ${cur} / ${tot} 张 · ${memText}` : `Pass 1 扫描与行程聚类中 · ${memText}`;
+      el.modelStatusText.textContent = tot > 0 ? `处理中 ${cur}/${tot}` : "扫描中…";
+      el.queueStatusText.textContent = activeEmb;
       el.aiProgressTrack.classList.remove("hidden");
-      const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 18;
+      const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 20;
       el.aiProgressFill.style.width = `${Math.max(6, pct)}%`;
     } else {
       el.modelDot.className = "status-dot ready";
-      el.modelStatusText.textContent = `${activeEmb} (${backendTag})`;
+      el.modelStatusText.textContent = "GPU 就绪";
       const totalIndexed = state.stats?.indexed_count || 0;
       el.queueStatusText.textContent =
-        totalIndexed > 0 ? `已持久索引 ${totalIndexed} 张 · ${memText}` : memText;
+        totalIndexed > 0
+          ? `${totalIndexed} 张 · 余量 ${mem.MemAvailable || "—"}G`
+          : `余量 ${mem.MemAvailable || "—"}G`;
       el.aiProgressTrack.classList.add("hidden");
     }
   }
 
-  // ==================== 数据库 & 语义向量检索加载 ====================
+  // ==================== 照片检索与头部状态 ====================
   async function loadPhotos(resetScroll = true) {
     const params = new URLSearchParams();
     params.set("sort_by", state.sortBy);
@@ -653,6 +736,10 @@
         params.set("match", state.tagMatchMode);
       } else if (state.navMode === "folder" && state.activeFolderId > 0) {
         params.set("folder_id", String(state.activeFolderId));
+      } else if (state.navMode === "location" && state.activeLocationId > 0) {
+        params.set("location_id", String(state.activeLocationId));
+      } else if (state.navMode === "unlocated") {
+        params.set("unlocated", "true");
       } else if (state.navMode === "person" && state.selectedPersonIds.length > 0) {
         params.set("person_ids", state.selectedPersonIds.join(","));
       }
@@ -690,38 +777,59 @@
       rebuildVirtualLayout();
       if (resetScroll) el.viewport.scrollTop = 0;
       renderVisibleVirtualRows(true);
+
+      // Refract ambient color from the top visible photo through the 3D frosted glass panels
+      const ambientEl = $("#ambient-photo-glow");
+      if (ambientEl) {
+        if (state.photos.length > 0 && state.photos[0].thumbnail_url) {
+          ambientEl.style.backgroundImage = `url("${state.photos[0].thumbnail_url}")`;
+          ambientEl.classList.add("active");
+        } else {
+          ambientEl.classList.remove("active");
+        }
+      }
     } catch (err) {
-      toast(`查询照片库失败: ${err.message}`);
+      toast(`查询失败: ${err.message}`);
     }
   }
 
   function updateViewHeader() {
     let title = "全部照片";
-    if (state.navMode === "live") title = "Apple Live 实况照片";
-    else if (state.navMode === "heic") title = "苹果 HEIC 高效格式照片";
-    else if (state.navMode === "raw") title = "相机专业 RAW 照片";
-    else if (state.navMode === "untagged") title = "未命中分类照片";
-    else if (state.navMode === "trash") title = "安全回收站 (不触碰 NAS 原文件)";
+    if (state.navMode === "live") title = "实况照片";
+    else if (state.navMode === "heic") title = "HEIC 照片";
+    else if (state.navMode === "raw") title = "RAW 照片";
+    else if (state.navMode === "untagged") title = "未分类照片";
+    else if (state.navMode === "trash") title = "回收站";
     else if (state.navMode === "category") {
-      const joiner = state.tagMatchMode === "all" ? " ∩ " : " ∪ ";
-      title = state.selectedTags.map((t) => `${catIcon(t)} ${t}`).join(joiner) || "分类";
+      const joiner = state.tagMatchMode === "all" ? " · " : " / ";
+      title = state.selectedTags.map((t) => Icons.catLabel(t)).join(joiner) || "分类";
     } else if (state.navMode === "folder") {
       const f = state.folders.find((x) => x.id === state.activeFolderId);
-      title = f ? `📁 ${f.name}` : "文件夹";
+      title = f ? f.name : "目录";
+    } else if (state.navMode === "location") {
+      const loc = state.locations.find((x) => x.id === state.activeLocationId);
+      if (loc) {
+        const reg = loc.region && loc.region !== loc.name ? ` · ${loc.region}` : "";
+        title = `${loc.name}${reg}`;
+      } else {
+        title = "拍摄地点";
+      }
+    } else if (state.navMode === "unlocated") {
+      title = "未记录地点";
     } else if (state.navMode === "person") {
       const names = state.selectedPersonIds.map(
         (id) => state.persons.find((p) => p.id === id)?.name || `人物 ${id}`
       );
-      title = names.length > 1 ? `👥 ${names.join(" + ")} 同框合照` : `👤 ${names[0] || "人物"}`;
+      title = names.length > 1 ? `${names.join(" + ")} 同框` : names[0] || "人物";
     }
 
     el.viewTitle.textContent = title;
-    el.viewSubtitle.textContent = `共 ${state.totalCount} 张 · ${formatBytes(state.totalBytes)}`;
+    el.viewSubtitle.textContent = `${state.totalCount} 张 · ${formatBytes(state.totalBytes)}`;
     el.btnEmptyTrash.classList.toggle("hidden", state.navMode !== "trash" || state.totalCount === 0);
 
     const chips = [];
     if (state.searchQ) {
-      const prefix = state.searchMode === "semantic" ? "🧠 AI语义" : "🗂️ 关键词";
+      const prefix = state.searchMode === "semantic" ? "语义" : "搜索";
       chips.push({
         label: `${prefix}: ${state.searchQ}`,
         clear: () => {
@@ -733,7 +841,7 @@
     }
     if (state.activeTripId) {
       chips.push({
-        label: `行程: ${state.activeTripId}`,
+        label: `行程 ${state.activeTripId.slice(-6)}`,
         clear: () => {
           state.activeTripId = "";
         },
@@ -741,7 +849,7 @@
     }
     if (state.filterFormat) {
       chips.push({
-        label: `格式: ${state.filterFormat.toUpperCase()}`,
+        label: state.filterFormat.toUpperCase(),
         clear: () => {
           state.filterFormat = "";
           $("#filter-format").value = "";
@@ -749,8 +857,9 @@
       });
     }
     if (state.filterOrientation) {
+      const mapOri = { landscape: "横构图", portrait: "竖构图", square: "方构图" };
       chips.push({
-        label: `构图: ${state.filterOrientation}`,
+        label: mapOri[state.filterOrientation] || state.filterOrientation,
         clear: () => {
           state.filterOrientation = "";
           $("#filter-orientation").value = "";
@@ -759,7 +868,7 @@
     }
     if (state.filterAiStatus) {
       chips.push({
-        label: `状态: ${state.filterAiStatus === "done" ? "已索引" : "待处理"}`,
+        label: state.filterAiStatus === "done" ? "已索引" : "处理中",
         clear: () => {
           state.filterAiStatus = "";
           $("#filter-ai-status").value = "";
@@ -768,7 +877,7 @@
     }
     if (state.filterMinFaces > 0) {
       chips.push({
-        label: `人数 ≥ ${state.filterMinFaces}`,
+        label: `≥ ${state.filterMinFaces} 人`,
         clear: () => {
           state.filterMinFaces = 0;
           $("#filter-min-faces").value = "0";
@@ -777,7 +886,7 @@
     }
     if (state.filterDateFrom || state.filterDateTo) {
       chips.push({
-        label: `日期: ${state.filterDateFrom || "..."} ~ ${state.filterDateTo || "..."}`,
+        label: `${state.filterDateFrom || "…"} ~ ${state.filterDateTo || "…"}`,
         clear: () => {
           state.filterDateFrom = "";
           state.filterDateTo = "";
@@ -802,7 +911,7 @@
     chips.forEach((ch) => {
       const span = document.createElement("span");
       span.className = "filter-chip";
-      span.innerHTML = `${escapeHtml(ch.label)} <b>✕</b>`;
+      span.innerHTML = `<span>${escapeHtml(ch.label)}</span>${Icons.svg("close", 11)}`;
       span.addEventListener("click", () => {
         ch.clear();
         renderFacets();
@@ -814,13 +923,14 @@
     if (state.photos.length === 0) {
       el.emptyState.classList.remove("hidden");
       if (state.folders.length === 0 && (state.stats?.total_photos || 0) === 0) {
-        el.emptyTitle.textContent = "开始构建你的本地高精度智能相册";
-        el.emptyDesc.innerHTML =
-          "点击下方按钮挂载 NAS 只读共享目录或本地相册文件夹，也可一键导入内置 11 类难例测试集体验防误判分类效果。<br/>所有分类信号与人工纠偏结果均持久存储在本地 SQLite + LanceDB 中。";
+        el.emptyTitle.textContent = "导入照片目录";
+        el.emptyDesc.textContent = "只读扫描本地或 NAS 目录，自动完成分类、地点、人物与实况配对。";
+        el.emptyGuideSteps?.classList.remove("hidden");
         $("#btn-empty-add-folder").classList.remove("hidden");
       } else {
-        el.emptyTitle.textContent = state.navMode === "trash" ? "安全回收站是空的" : "当前筛选条件下没有匹配的照片";
-        el.emptyDesc.textContent = "你可以尝试切换左侧分类标签、调整交集/并集模式或清空检索条件。";
+        el.emptyTitle.textContent = state.navMode === "trash" ? "回收站为空" : "无匹配照片";
+        el.emptyDesc.textContent = state.navMode === "trash" ? "移入回收站的照片会在此显示。" : "可尝试切换分类或重置筛选条件。";
+        el.emptyGuideSteps?.classList.add("hidden");
         $("#btn-empty-add-folder").classList.add("hidden");
       }
     } else {
@@ -875,11 +985,11 @@
         state.virtualRows.push({
           type: "header",
           top: y,
-          height: 44,
+          height: 42,
           date: g.date,
           photoIds: g.items.map((x) => x.id),
         });
-        y += 44;
+        y += 42;
 
         for (let i = 0; i < g.items.length; i += cols) {
           const slice = g.items.slice(i, i + cols);
@@ -978,7 +1088,7 @@
         <span>${escapeHtml(formatChineseDate(row.date))}</span>
         <span class="date-count">${row.photoIds.length} 张</span>
       </div>
-      <button class="date-select-btn">全选当天</button>
+      <button class="date-select-btn">选择当天</button>
     `;
     div.querySelector(".date-select-btn").addEventListener("click", () => {
       const allSelected = row.photoIds.every((id) => state.selectedIds.has(id));
@@ -993,17 +1103,21 @@
   }
 
   function formatTileTagsText(p) {
-    if (p.ai_status !== "done") return "待推理...";
-    if (!p.tag_names || !p.tag_names.length) return "未命中标签";
-    return p.tag_names.slice(0, 3).join(" · ") + (p.tag_names.length > 3 ? ` +${p.tag_names.length - 3}` : "");
+    if (p.ai_status !== "done") return "处理中…";
+    if (!p.tag_names || !p.tag_names.length) return "未分类";
+    const labels = p.tag_names.map((t) => Icons.catLabel(t));
+    return labels.slice(0, 3).join(" · ") + (labels.length > 3 ? ` +${labels.length - 3}` : "");
   }
 
   function createTilesRowDom(row) {
     const wrapper = document.createElement("div");
+    const checkSvg = Icons.svg("check", 13);
+
     for (const t of row.tiles) {
       const p = t.photo;
+      const isSel = state.selectedIds.has(p.id);
       const tile = document.createElement("div");
-      tile.className = "photo-tile" + (state.selectedIds.has(p.id) ? " selected" : "");
+      tile.className = "photo-tile" + (isSel ? " selected" : "");
       tile.dataset.id = String(p.id);
       tile.style.top = `${row.top}px`;
       tile.style.left = `${t.left}px`;
@@ -1012,10 +1126,16 @@
 
       const badges = [];
       if (p.similarity !== null && p.similarity !== undefined) {
-        badges.push(`<span class="badge-pill badge-sim">相似度 ${(p.similarity * 100).toFixed(1)}%</span>`);
+        badges.push(`<span class="badge-pill badge-sim">${(p.similarity * 100).toFixed(0)}%</span>`);
+      }
+      if (p.location_name && state.navMode !== "location") {
+        const locSvg = Icons.svg(p.location_is_home ? "home" : "mapPin", 10);
+        badges.push(
+          `<span class="badge-pill badge-loc" title="${escapeHtml(p.location_name)}">${locSvg}<span>${escapeHtml(p.location_name)}</span></span>`
+        );
       }
       if (p.is_live) {
-        badges.push(`<span class="badge-pill badge-live" title="悬停预览 Apple Live 实况视频">◎ LIVE</span>`);
+        badges.push(`<span class="badge-pill badge-live" title="悬停预览实况">${Icons.svg("live", 10)}<span>LIVE</span></span>`);
       }
       if (p.format_group === "raw") {
         badges.push(`<span class="badge-pill badge-raw">${escapeHtml(p.file_ext.toUpperCase())}</span>`);
@@ -1024,10 +1144,11 @@
       }
 
       const catText = formatTileTagsText(p);
-      const faceBadge = p.face_count > 0 ? `<span class="tile-faces">👤 ${p.face_count}</span>` : "";
+      const faceBadge =
+        p.face_count > 0 ? `<span class="tile-faces">${Icons.svg("user", 11)}<span>${p.face_count}</span></span>` : "";
 
       tile.innerHTML = `
-        <div class="tile-check" data-check="${escapeHtml(p.id)}">${state.selectedIds.has(p.id) ? "✓" : ""}</div>
+        <div class="tile-check" data-check="${escapeHtml(p.id)}">${isSel ? checkSvg : ""}</div>
         <div class="tile-badges">${badges.join("")}</div>
         <img class="tile-img" src="${escapeHtml(p.thumbnail_url)}" loading="lazy" decoding="async" alt="${escapeHtml(p.file_name)}" />
         <div class="tile-footer">
@@ -1041,6 +1162,14 @@
         handlePhotoSelectClick(p, e.shiftKey);
       });
 
+      tile.addEventListener("mouseenter", () => {
+        const ambientEl = $("#ambient-photo-glow");
+        if (ambientEl && p.thumbnail_url) {
+          ambientEl.style.backgroundImage = `url("${p.thumbnail_url}")`;
+          ambientEl.classList.add("active");
+        }
+      });
+
       tile.addEventListener("click", (e) => {
         if (state.selectedIds.size > 0 || e.shiftKey || e.ctrlKey || e.metaKey) {
           handlePhotoSelectClick(p, e.shiftKey);
@@ -1049,7 +1178,7 @@
         }
       });
 
-      // Apple Live Photo hover video preview right inside the grid!
+      // Apple Live Photo 悬停播放
       if (p.is_live && p.has_live_video && p.live_url) {
         let hoverVid = null;
         tile.addEventListener("mouseenter", () => {
@@ -1078,7 +1207,7 @@
     return wrapper;
   }
 
-  // ==================== 多选、Shift 连选与拖拽框选 (String photo_id!) ====================
+  // ==================== 多选与框选 ====================
   function handlePhotoSelectClick(photo, isShift) {
     const idx = photo._index;
     const willSelect = !state.selectedIds.has(photo.id);
@@ -1102,13 +1231,14 @@
   }
 
   function syncMountedSelectionClasses() {
+    const checkSvg = Icons.svg("check", 13);
     el.viewport.classList.toggle("selection-mode", state.selectedIds.size > 0);
     el.canvas.querySelectorAll(".photo-tile").forEach((tile) => {
       const pid = String(tile.dataset.id);
       const sel = state.selectedIds.has(pid);
       tile.classList.toggle("selected", sel);
       const chk = tile.querySelector(".tile-check");
-      if (chk) chk.textContent = sel ? "✓" : "";
+      if (chk) chk.innerHTML = sel ? checkSvg : "";
     });
   }
 
@@ -1123,7 +1253,7 @@
     const count = state.selectedIds.size;
     if (count === 0) {
       el.selectionDock.classList.add("hidden");
-      el.btnSelectAll.textContent = "全选当前视图";
+      el.btnSelectAll.textContent = "全选";
       return;
     }
 
@@ -1138,8 +1268,7 @@
     el.selectionDock.classList.remove("hidden");
     el.dockNormalActions.classList.toggle("hidden", state.navMode === "trash");
     el.dockTrashActions.classList.toggle("hidden", state.navMode !== "trash");
-    el.btnSelectAll.textContent =
-      count === state.photos.length ? "取消全选" : `全选当前 (${state.photos.length})`;
+    el.btnSelectAll.textContent = count === state.photos.length ? "取消全选" : `全选 (${state.photos.length})`;
   }
 
   function setupMarqueeDragSelection() {
@@ -1203,7 +1332,7 @@
     });
   }
 
-  // ==================== 全屏高清查看器 (Lightbox) & 多标签正/负向锁定面板 ====================
+  // ==================== Lightbox 与双层检查器 ====================
   async function openLightbox(index) {
     if (index < 0 || index >= state.photos.length) return;
     state.lightboxOpen = true;
@@ -1219,12 +1348,7 @@
     const fmt = p.is_live ? `LIVE · ${(p.file_ext || "JPG").toUpperCase()}` : (p.file_ext || "JPG").toUpperCase();
     el.lbFormatBadge.textContent = fmt;
     el.lbFormatBadge.classList.remove("hidden");
-
-    if (p.is_live && p.has_live_video) {
-      el.lbLiveBtn.classList.remove("hidden");
-    } else {
-      el.lbLiveBtn.classList.add("hidden");
-    }
+    el.lbLiveBtn.classList.toggle("hidden", !(p.is_live && p.has_live_video));
 
     el.lbImage.classList.remove("hidden");
     el.lbImage.src = p.preview_url || `/api/v1/photos/${p.id}/preview`;
@@ -1287,11 +1411,12 @@
       if (p) {
         p.tags = res.active_tags || [];
         p.tag_names = p.tags.map((t) => t.tag);
-        p.category = p.tag_names[0] || "未命中分类";
+        p.category = p.tag_names[0] || "未分类";
       }
-      if (targetState === "active") toast(`已添加并锁定「${tag}」`);
-      else if (targetState === "rejected") toast(`已永久排除误标「${tag}」（重算与换模型均不再复发）`);
-      else toast(`已解除「${tag}」的人工锁定，恢复自动判定`);
+      const label = Icons.catLabel(tag);
+      if (targetState === "active") toast(`已锁定「${label}」`);
+      else if (targetState === "rejected") toast(`已排除「${label}」`);
+      else toast(`已恢复「${label}」自动判定`);
 
       const detail = await api(`/api/v1/photos/${photoId}`);
       if (state.lightboxOpen && state.photos[state.lightboxIndex]?.id === photoId) {
@@ -1308,21 +1433,25 @@
     const activeTags = detail?.tags || p.tags || [];
     const rejectedTags = detail?.rejected_overrides || [];
 
-    // 1. Active Multi-Label Tags
+    // 1. 当前标签
     if (!activeTags.length) {
-      el.lbTags.innerHTML = `<span class="empty-mini">当前无生效分类标签</span>`;
+      el.lbTags.innerHTML = `<span class="empty-mini">无分类标签</span>`;
     } else {
       el.lbTags.innerHTML = activeTags
         .map((t) => {
           const isLocked = Boolean(t.is_user_override);
           const confPct = Math.round((t.confidence || 0) * 100);
+          const leadIcon = isLocked ? Icons.svg("lock", 11) : Icons.catSvg(t.tag, 12);
           return `
             <span class="insp-tag-pill ${isLocked ? "user-locked" : ""}">
-              <span class="tag-click" data-jump-tag="${escapeHtml(t.tag)}" title="点击查看全部「${escapeHtml(t.tag)}」">
-                ${isLocked ? "🔒" : catIcon(t.tag)} ${escapeHtml(t.tag)}
+              <span class="tag-click" data-jump-tag="${escapeHtml(t.tag)}" title="查看全部">
+                ${leadIcon}
+                <span>${escapeHtml(Icons.catLabel(t.tag))}</span>
               </span>
-              <span class="tag-conf">${isLocked ? "人工锁定" : `${confPct}%`}</span>
-              <button class="tag-reject-btn" data-reject-tag="${escapeHtml(t.tag)}" title="永久剔除此标签 (state=rejected)">✕</button>
+              <span class="tag-conf">${isLocked ? "锁定" : `${confPct}%`}</span>
+              <button class="tag-reject-btn" data-reject-tag="${escapeHtml(t.tag)}" title="排除误标">
+                ${Icons.svg("close", 10)}
+              </button>
             </span>
           `;
         })
@@ -1341,12 +1470,12 @@
       el.lbTags.querySelectorAll("[data-reject-tag]").forEach((btn) => {
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
-          patchSinglePhotoTag(p.id, btn.dataset.rejectTag, "rejected", "studio_ui_reject_false_positive");
+          patchSinglePhotoTag(p.id, btn.dataset.rejectTag, "rejected", "studio_ui_reject");
         });
       });
     }
 
-    // 2. Rejected Negative-Locked Tags
+    // 2. 已排除误标
     if (!rejectedTags.length) {
       el.lbRejectedBlock.classList.add("hidden");
     } else {
@@ -1355,8 +1484,9 @@
         .map(
           (t) => `
             <span class="insp-rejected-pill">
-              <span>🚫 ${escapeHtml(t.tag)}</span>
-              <button data-unlock-tag="${escapeHtml(t.tag)}" title="解除负向锁定，恢复 AI 自动判定">↩ 恢复</button>
+              ${Icons.svg("ban", 11)}
+              <span>${escapeHtml(Icons.catLabel(t.tag))}</span>
+              <button data-unlock-tag="${escapeHtml(t.tag)}">恢复</button>
             </span>
           `
         )
@@ -1368,38 +1498,61 @@
       });
     }
 
-    // 3. AI Gate-2 & Fusion Evidence Summary
-    const evLines = [];
-    for (const t of activeTags) {
-      const ev = t.evidence;
-      if (!ev) continue;
-      const parts = [];
-      if (ev.verified_human_faces !== undefined) parts.push(`验证真人脸 ${ev.verified_human_faces} 张`);
-      if (ev.foreground_group_people !== undefined) parts.push(`前景合照 ${ev.foreground_group_people} 人`);
-      if (ev.trip_id) parts.push(`行程 ${ev.trip_id}`);
-      if (ev.ocr_boxes !== undefined && ev.ocr_boxes > 0) parts.push(`文本行 ${ev.ocr_boxes}`);
-      if (ev.margin !== undefined) parts.push(`对比度裕度 +${ev.margin}`);
-      if (ev.ui_visual_margin !== undefined) parts.push(`UI裕度 ${ev.ui_visual_margin}`);
-      if (ev.rejected_candidates && ev.rejected_candidates.length) {
-        const rejStr = ev.rejected_candidates.map((r) => r.winning_group).join(", ");
-        parts.push(`门禁2已拦截非人干扰: ${rejStr}`);
-      }
-      if (ev.suppressed_tags && ev.suppressed_tags.length) {
-        const supStr = ev.suppressed_tags.map((s) => s.tag).join("/");
-        parts.push(`跨类抑制: ${supStr}`);
-      }
-      if (ev.reason) parts.push(`备注: ${ev.reason}`);
-      evLines.push(
-        `<div class="evidence-line"><b>[${escapeHtml(t.tag)}]</b> 来源: <code>${escapeHtml(t.source)}</code>${
-          parts.length ? " · " + escapeHtml(parts.join(" | ")) : ""
-        }</div>`
-      );
-    }
-    el.lbEvidence.innerHTML = evLines.length
-      ? evLines.join("")
-      : `<span class="empty-mini">当前照片无命中标签判据（已过滤假阳性）</span>`;
+    // 3. 拍摄地点
+    const locObj =
+      detail?.location ||
+      (p.location_id
+        ? {
+            id: p.location_id,
+            name: p.location_name,
+            region: p.location_region,
+            is_home: p.location_is_home,
+            source: p.location_source,
+            is_user_override: p.location_override,
+          }
+        : null);
 
-    // 4. Recognized Persons in this photo
+    if (locObj && locObj.name) {
+      const isLocLocked = Boolean(locObj.is_user_override);
+      const locSvg = Icons.svg(locObj.is_home ? "home" : "mapPin", 13);
+      const srcLabel = formatLocationSource(locObj.source, isLocLocked);
+      const regionSuffix = locObj.region && locObj.region !== locObj.name ? ` · ${locObj.region}` : "";
+      el.lbLocationBox.innerHTML = `
+        <div class="insp-location-card ${isLocLocked ? "user-locked" : ""}">
+          <div class="insp-location-jump" data-jump-loc="${locObj.id}" title="查看该地点相册">
+            <div class="insp-location-name">${locSvg}<span>${escapeHtml(locObj.name)}${escapeHtml(regionSuffix)}</span></div>
+            <div class="insp-location-meta">${escapeHtml(srcLabel)}</div>
+          </div>
+          <button class="insp-location-btn" id="lb-edit-location-btn">修改</button>
+        </div>
+      `;
+      el.lbLocationBox.querySelector("[data-jump-loc]")?.addEventListener("click", () => {
+        if (!locObj.id) return;
+        closeLightbox();
+        state.navMode = "location";
+        state.activeLocationId = Number(locObj.id);
+        state.selectedTags = [];
+        state.activeFolderId = 0;
+        state.selectedPersonIds = [];
+        renderSidebar();
+        loadPhotos();
+      });
+      $("#lb-edit-location-btn")?.addEventListener("click", () => {
+        openAssignLocationModal([p.id], locObj.name, isLocLocked);
+      });
+    } else {
+      el.lbLocationBox.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+          <span class="empty-mini" style="padding:0;">未记录地点</span>
+          <button class="insp-location-btn" id="lb-add-location-btn">指定地点</button>
+        </div>
+      `;
+      $("#lb-add-location-btn")?.addEventListener("click", () => {
+        openAssignLocationModal([p.id], "", false);
+      });
+    }
+
+    // 4. 同框人物
     const faces = detail?.faces || (p.persons || []).map((pe) => ({
       id: pe.avatar_face_id,
       person_id: pe.id,
@@ -1407,7 +1560,7 @@
     }));
 
     if (!faces.length) {
-      el.lbPersons.innerHTML = `<span class="empty-mini">未检出需要聚类的人物正脸</span>`;
+      el.lbPersons.innerHTML = `<span class="empty-mini">无人物正脸</span>`;
     } else {
       el.lbPersons.innerHTML = faces
         .map((f) => {
@@ -1433,7 +1586,7 @@
       });
     }
 
-    // 5. EXIF, GPS, Trip & NAS File Paths
+    // 5. 第一层精简概览 vs 第二层完整技术判据
     const exif = detail?.exif || {};
     const width = detail?.width || p.width || 0;
     const height = detail?.height || p.height || 0;
@@ -1444,26 +1597,126 @@
       ? detail.files.filter((f) => !f.is_missing).map((f) => f.file_path)
       : p.file_paths || [p.file_path];
 
-    const rows = [
-      ["内容哈希 ID", `${p.id.slice(0, 16)}...`],
-      ["拍摄时间", detail?.taken_at || p.taken_at || "—"],
+    const deviceName = [exif.make, exif.model].filter(Boolean).join(" ") || "—";
+    const summaryRows = [
+      ["时间", (detail?.taken_at || p.taken_at || "—").replace("T", " ")],
+      ["设备", deviceName],
       ["分辨率", width > 0 ? `${width} × ${height}` : "—"],
-      ["文件大小", formatBytes(detail?.file_size || p.file_size)],
-      ["相机品牌", exif.make || "—"],
-      ["设备型号", exif.model || "—"],
-      ["镜头", exif.lens || "—"],
-      ["光圈 / 曝光", [exif.fnumber ? `f/${exif.fnumber}` : "", exif.exposure].filter(Boolean).join(" · ") || "—"],
-      ["ISO", exif.iso ? `ISO ${exif.iso}` : "—"],
-      ["GPS 坐标", gpsLat !== null && gpsLat !== undefined ? `${gpsLat}, ${gpsLon}` : "无 GPS"],
-      ["旅游行程会话", tripId || "常驻地 / 非行程"],
-      ["文件路径", allPaths.join("\n")],
+      ["体积", formatBytes(detail?.file_size || p.file_size)],
     ];
-    el.lbExifList.innerHTML = rows
+    if (el.lbExifSummary) {
+      el.lbExifSummary.innerHTML = summaryRows
+        .map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v || "—"))}</dd>`)
+        .join("");
+    }
+
+    const evLines = [];
+    for (const t of activeTags) {
+      const ev = t.evidence;
+      if (!ev) continue;
+      const parts = [];
+      if (ev.verified_human_faces !== undefined) parts.push(`真人脸 ${ev.verified_human_faces}`);
+      if (ev.foreground_group_people !== undefined) parts.push(`前景 ${ev.foreground_group_people}人`);
+      if (ev.trip_id) parts.push(`行程 ${ev.trip_id}`);
+      if (ev.ocr_boxes !== undefined && ev.ocr_boxes > 0) parts.push(`文本行 ${ev.ocr_boxes}`);
+      if (ev.margin !== undefined) parts.push(`裕度 +${ev.margin}`);
+      if (ev.rejected_candidates && ev.rejected_candidates.length) {
+        parts.push(`拦截: ${ev.rejected_candidates.map((r) => r.winning_group).join(",")}`);
+      }
+      if (ev.suppressed_tags && ev.suppressed_tags.length) {
+        parts.push(`抑制: ${ev.suppressed_tags.map((s) => s.tag).join("/")}`);
+      }
+      evLines.push(
+        `<div class="evidence-line"><b>[${escapeHtml(Icons.catLabel(t.tag))}]</b> <code>${escapeHtml(t.source)}</code>${
+          parts.length ? " · " + escapeHtml(parts.join(" | ")) : ""
+        }</div>`
+      );
+    }
+    el.lbEvidence.innerHTML = evLines.length
+      ? evLines.join("")
+      : `<span class="empty-mini">无命中判据</span>`;
+
+    const fullRows = [
+      ["镜头", exif.lens || "—"],
+      ["曝光", [exif.fnumber ? `f/${exif.fnumber}` : "", exif.exposure, exif.iso ? `ISO ${exif.iso}` : ""].filter(Boolean).join(" · ") || "—"],
+      ["坐标", gpsLat !== null && gpsLat !== undefined ? `${gpsLat}, ${gpsLon}` : "无 GPS"],
+      ["行程", tripId || "非行程"],
+      ["哈希", `${p.id.slice(0, 16)}…`],
+      ["路径", allPaths.join("\n")],
+    ];
+    el.lbExifList.innerHTML = fullRows
       .map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v || "—"))}</dd>`)
       .join("");
   }
 
-  // ==================== 本地 / NAS 文件夹可视化浏览弹窗 ====================
+  function formatLocationSource(source, isUserOverride) {
+    if (isUserOverride || source === "manual" || source === "user") return "人工指定 · 永久锁定";
+    if (source === "gps") return "GPS 离线解析";
+    if (source === "trip_inherit") return "同行程自动继承";
+    if (source === "folder_hint") return "目录地名识别";
+    return "自动聚合";
+  }
+
+  function openAssignLocationModal(photoIds, initialName = "", showUnlock = false) {
+    if (!photoIds || !photoIds.length) return;
+    state.assignLocationTargetIds = photoIds;
+    el.assignLocationTitle.textContent =
+      photoIds.length > 1 ? `设置 ${photoIds.length} 张照片的地点` : "设置拍摄地点";
+    el.assignLocationInput.value = initialName || "";
+    $("#btn-reset-auto-location").classList.toggle("hidden", !showUnlock && photoIds.length <= 1 && !initialName);
+
+    if (state.locations.length > 0) {
+      el.existingLocationsPicksWrap.classList.remove("hidden");
+      el.existingLocationsPicks.innerHTML = state.locations
+        .map((loc) => {
+          const iconSvg = Icons.svg(loc.is_home ? "home" : "mapPin", 12);
+          return `<button type="button" class="facet-pill" data-pick-loc="${escapeHtml(loc.name)}">${iconSvg}<span>${escapeHtml(loc.name)} (${loc.photo_count})</span></button>`;
+        })
+        .join("");
+      el.existingLocationsPicks.querySelectorAll("[data-pick-loc]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          el.assignLocationInput.value = btn.dataset.pickLoc;
+          el.assignLocationInput.focus();
+        });
+      });
+    } else {
+      el.existingLocationsPicksWrap.classList.add("hidden");
+    }
+
+    el.assignLocationModal.classList.remove("hidden");
+    setTimeout(() => el.assignLocationInput.focus(), 30);
+  }
+
+  async function submitAssignLocation(locationName) {
+    const ids = state.assignLocationTargetIds;
+    if (!ids || !ids.length) return;
+    try {
+      await api("/api/v1/studio/photos/location", {
+        method: "POST",
+        body: { photo_ids: ids, location_name: locationName },
+      });
+      el.assignLocationModal.classList.add("hidden");
+      toast(locationName && locationName.trim() ? `已归入「${locationName.trim()}」` : "已恢复自动地点识别");
+
+      if (state.selectedIds.size > 0 && ids.length > 1) {
+        clearSelection();
+      }
+      await refreshBootstrap();
+      await loadPhotos(false);
+
+      if (state.lightboxOpen) {
+        const cur = state.photos[state.lightboxIndex];
+        if (cur) {
+          const detail = await api(`/api/v1/photos/${cur.id}`);
+          renderInspector(cur, detail);
+        }
+      }
+    } catch (err) {
+      toast(err.message);
+    }
+  }
+
+  // ==================== 目录可视化浏览弹窗 ====================
   async function openFolderModal() {
     el.folderModal.classList.remove("hidden");
     await browseDirectory(state.fsCurrentPath || "");
@@ -1477,25 +1730,25 @@
       state.fsParentPath = data.parent || "";
       el.fsCurrentPath.textContent = data.current;
       el.folderPathInput.value = data.current;
-      el.fsImgHint.textContent = data.direct_images > 0 ? `当前目录含 ${data.direct_images}+ 张照片` : "";
+      el.fsImgHint.textContent = data.direct_images > 0 ? `${data.direct_images}+ 张照片` : "";
 
       const shortcuts = data.shortcuts || [];
       el.fsShortcuts.innerHTML = shortcuts
-        .map((s) => `<button class="facet-pill" data-path="${escapeHtml(s.path)}">📁 ${escapeHtml(s.label)}</button>`)
+        .map((s) => `<button class="facet-pill" data-path="${escapeHtml(s.path)}">${Icons.svg("hardDrive", 12)}<span>${escapeHtml(s.label)}</span></button>`)
         .join("");
       el.fsShortcuts.querySelectorAll(".facet-pill").forEach((b) => {
         b.addEventListener("click", () => browseDirectory(b.dataset.path));
       });
 
       if (!data.dirs || !data.dirs.length) {
-        el.fsDirList.innerHTML = `<div class="empty-mini">此目录下没有子文件夹，可直接点击上方「导入并扫描」</div>`;
+        el.fsDirList.innerHTML = `<div class="empty-mini">无子目录，可直接点击下方「开始导入」</div>`;
       } else {
         el.fsDirList.innerHTML = data.dirs
           .map(
             (d) => `
             <div class="fs-dir-item" data-path="${escapeHtml(d.path)}">
-              <span>📁 ${escapeHtml(d.name)}</span>
-              <span class="date-count">${d.image_hint_count > 0 ? `${d.image_hint_count}+ 张图片` : ""}</span>
+              <span class="fs-dir-name">${Icons.svg("folder", 14)}<span>${escapeHtml(d.name)}</span></span>
+              <span class="date-count">${d.image_hint_count > 0 ? `${d.image_hint_count}+ 张` : ""}</span>
             </div>
           `
           )
@@ -1509,7 +1762,7 @@
     }
   }
 
-  // ==================== SSE 实时后台进度与标签推送流 ====================
+  // ==================== SSE 实时事件流 ====================
   function connectSSE() {
     const es = new EventSource("/api/v1/studio/events");
     let debounceTimer = null;
@@ -1559,20 +1812,21 @@
         } else if (msg.type === "job_failed") {
           state.activeJob = null;
           renderEngineAndJobStatus();
-          toast(`后台任务异常: ${msg.error || "未知错误"}`);
+          toast(`任务异常: ${msg.error || "未知错误"}`);
         }
       } catch (_) {}
     };
   }
 
-  // ==================== 事件绑定 ====================
+  // ==================== 交互与多层页签绑定 ====================
   function bindEvents() {
-    // 左侧总览视图切换
+    // 左侧图库导航
     document.querySelectorAll(".nav-section > .nav-item").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.navMode = btn.dataset.nav;
         state.selectedTags = [];
         state.activeFolderId = 0;
+        state.activeLocationId = 0;
         state.selectedPersonIds = [];
         state.activeTripId = "";
         clearSelection();
@@ -1582,7 +1836,7 @@
       });
     });
 
-    // 多标签组合筛选 & 交集/并集切换
+    // 多标签模式切换
     el.btnToggleMultiTag.addEventListener("click", () => {
       state.multiTagMode = !state.multiTagMode;
       if (!state.multiTagMode && state.selectedTags.length > 1) {
@@ -1600,16 +1854,163 @@
       }
     });
 
-    // 多人同框切换
+    // 筛选抽屉三层页签切换
+    document.querySelectorAll("[data-filter-tab]").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        const targetId = tabBtn.dataset.filterTab;
+        document.querySelectorAll("[data-filter-tab]").forEach((b) => b.classList.toggle("active", b === tabBtn));
+        document.querySelectorAll(".filter-tab-pane").forEach((pane) => pane.classList.toggle("active", pane.id === targetId));
+      });
+    });
+
+    // Lightbox 检查器两层页签切换
+    document.querySelectorAll("[data-insp-tab]").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        const targetId = tabBtn.dataset.inspTab;
+        document.querySelectorAll("[data-insp-tab]").forEach((b) => b.classList.toggle("active", b === tabBtn));
+        document.querySelectorAll(".insp-tab-pane").forEach((pane) => pane.classList.toggle("active", pane.id === targetId));
+      });
+    });
+
+    // 系统设置中心双栏页签切换
+    document.querySelectorAll("[data-settings-tab]").forEach((tabBtn) => {
+      tabBtn.addEventListener("click", () => {
+        const targetId = tabBtn.dataset.settingsTab;
+        document.querySelectorAll("[data-settings-tab]").forEach((b) => b.classList.toggle("active", b === tabBtn));
+        document.querySelectorAll(".settings-tab-pane").forEach((pane) => pane.classList.toggle("active", pane.id === targetId));
+      });
+    });
+
+    // 整理向导快捷跳转
+    $("#btn-guide-unlocated")?.addEventListener("click", () => {
+      el.reanalyzeModal.classList.add("hidden");
+      state.navMode = "unlocated";
+      state.activeLocationId = 0;
+      state.selectedTags = [];
+      state.activeFolderId = 0;
+      state.selectedPersonIds = [];
+      clearSelection();
+      renderSidebar();
+      loadPhotos();
+    });
+    $("#btn-guide-merge-loc")?.addEventListener("click", () => {
+      el.reanalyzeModal.classList.add("hidden");
+      el.btnMergeLocations.click();
+    });
+    $("#btn-guide-merge-person")?.addEventListener("click", () => {
+      el.reanalyzeModal.classList.add("hidden");
+      $("#btn-merge-persons").click();
+    });
+
+    // 地点：未记录 & 合并弹窗
+    el.btnUnlocatedPhotos.addEventListener("click", () => {
+      state.navMode = state.navMode === "unlocated" ? "all" : "unlocated";
+      state.activeLocationId = 0;
+      state.selectedTags = [];
+      state.activeFolderId = 0;
+      state.selectedPersonIds = [];
+      clearSelection();
+      renderSidebar();
+      loadPhotos();
+    });
+
+    el.btnMergeLocations.addEventListener("click", () => {
+      if (state.locations.length < 2) {
+        toast("至少需要 2 个地点相册才能合并");
+        return;
+      }
+      state.mergeLocationIds = [];
+      el.mergeLocationsGrid.innerHTML = state.locations
+        .map((loc) => {
+          const coverSrc = loc.cover_photo_id
+            ? `/api/v1/photos/${encodeURIComponent(loc.cover_photo_id)}/thumbnail`
+            : "";
+          const iconSvg = Icons.svg(loc.is_home ? "home" : "mapPin", 13);
+          const sub = loc.region && loc.region !== loc.name ? loc.region : "地点相册";
+          return `
+            <div class="location-card" data-mlid="${loc.id}">
+              <div class="location-thumb">
+                ${coverSrc ? `<img src="${coverSrc}" alt="" />` : iconSvg}
+              </div>
+              <div class="location-info">
+                <div class="location-title">${iconSvg}<span>${escapeHtml(loc.name)}</span></div>
+                <div class="location-sub">${escapeHtml(sub)}</div>
+              </div>
+              <span class="location-count">${loc.photo_count}</span>
+            </div>
+          `;
+        })
+        .join("");
+
+      el.mergeLocationsGrid.querySelectorAll(".location-card").forEach((c) => {
+        c.addEventListener("click", () => {
+          const id = Number(c.dataset.mlid);
+          const idx = state.mergeLocationIds.indexOf(id);
+          if (idx >= 0) state.mergeLocationIds.splice(idx, 1);
+          else state.mergeLocationIds.push(id);
+          c.classList.toggle("active", state.mergeLocationIds.includes(id));
+        });
+      });
+      el.mergeLocationModal.classList.remove("hidden");
+    });
+
+    $("#btn-close-merge-location-modal").addEventListener("click", () => el.mergeLocationModal.classList.add("hidden"));
+    $("#btn-cancel-merge-location").addEventListener("click", () => el.mergeLocationModal.classList.add("hidden"));
+    $("#btn-confirm-merge-location").addEventListener("click", async () => {
+      if (state.mergeLocationIds.length < 2) {
+        toast("请至少点选 2 个地点卡片");
+        return;
+      }
+      const [targetId, ...sourceIds] = state.mergeLocationIds;
+      try {
+        await api("/api/v1/studio/locations/merge", {
+          method: "POST",
+          body: { target_id: targetId, source_ids: sourceIds },
+        });
+        el.mergeLocationModal.classList.add("hidden");
+        toast("地点已合并");
+        state.activeLocationId = targetId;
+        state.navMode = "location";
+        await refreshBootstrap();
+        await loadPhotos();
+      } catch (err) {
+        toast(err.message);
+      }
+    });
+
+    // 指定地点弹窗
+    $("#btn-batch-location").addEventListener("click", () => {
+      const ids = Array.from(state.selectedIds);
+      if (!ids.length) return;
+      openAssignLocationModal(ids, "", true);
+    });
+    $("#btn-close-assign-location").addEventListener("click", () => el.assignLocationModal.classList.add("hidden"));
+    $("#btn-cancel-assign-location").addEventListener("click", () => el.assignLocationModal.classList.add("hidden"));
+    $("#btn-confirm-assign-location").addEventListener("click", () => {
+      const val = el.assignLocationInput.value.trim();
+      if (!val) {
+        toast("请输入地点名称");
+        return;
+      }
+      submitAssignLocation(val);
+    });
+    el.assignLocationInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("#btn-confirm-assign-location").click();
+      }
+    });
+    $("#btn-reset-auto-location").addEventListener("click", () => submitAssignLocation(""));
+
+    // 多人同框与人物合并
     $("#btn-toggle-multi-person").addEventListener("click", () => {
       state.multiPersonMode = !state.multiPersonMode;
       renderSidebar();
     });
 
-    // 人物合并弹窗
     $("#btn-merge-persons").addEventListener("click", () => {
       if (state.persons.length < 2) {
-        toast("至少需要 2 个人物聚类才能执行合并");
+        toast("至少需要 2 个人物聚类才能合并");
         return;
       }
       state.mergeSelectedIds = [];
@@ -1641,7 +2042,7 @@
     $("#btn-cancel-merge").addEventListener("click", () => el.mergeModal.classList.add("hidden"));
     $("#btn-confirm-merge").addEventListener("click", async () => {
       if (state.mergeSelectedIds.length < 2) {
-        toast("请至少勾选 2 个属于同一人的人物头像");
+        toast("请至少点选 2 个人物头像");
         return;
       }
       const [targetId, ...sourceIds] = state.mergeSelectedIds;
@@ -1651,7 +2052,7 @@
           body: { target_id: targetId, source_ids: sourceIds },
         });
         el.mergeModal.classList.add("hidden");
-        toast("人物合并成功");
+        toast("人物已合并");
         state.selectedPersonIds = [];
         await refreshBootstrap();
         await loadPhotos(false);
@@ -1660,7 +2061,7 @@
       }
     });
 
-    // 搜索模式切换 (关键词 vs SigLIP 2 语义搜图)
+    // 搜索与筛选
     el.btnModeKeyword.addEventListener("click", () => setSearchMode("keyword"));
     el.btnModeSemantic.addEventListener("click", () => setSearchMode("semantic"));
 
@@ -1669,7 +2070,7 @@
       state.searchQ = el.searchInput.value;
       el.btnClearSearch.classList.toggle("hidden", !state.searchQ);
       clearTimeout(searchTimer);
-      const delay = state.searchMode === "semantic" ? 380 : 180;
+      const delay = state.searchMode === "semantic" ? 360 : 180;
       searchTimer = setTimeout(() => {
         renderFacets();
         loadPhotos();
@@ -1684,7 +2085,6 @@
       loadPhotos();
     });
 
-    // 高级多维筛选开关与字段
     el.btnToggleFilters.addEventListener("click", () => {
       el.advancedFilterPanel.classList.toggle("hidden");
       el.btnToggleFilters.classList.toggle("active", !el.advancedFilterPanel.classList.contains("hidden"));
@@ -1718,7 +2118,7 @@
       loadPhotos();
     });
 
-    // 排序与网格无级缩放
+    // 排序与缩放
     el.sortSelect.addEventListener("change", () => {
       state.sortBy = el.sortSelect.value;
       loadPhotos();
@@ -1747,7 +2147,7 @@
 
     setupMarqueeDragSelection();
 
-    // 全选 / 批量多标签正负向锁定 / 安全回收站
+    // 批量操作舱
     el.btnSelectAll.addEventListener("click", () => {
       if (state.selectedIds.size === state.photos.length && state.photos.length > 0) {
         clearSelection();
@@ -1768,9 +2168,9 @@
       try {
         await api("/api/v1/studio/photos/tags/batch", {
           method: "POST",
-          body: { photo_ids: ids, tag, state: "active", note: "studio_batch_active_lock" },
+          body: { photo_ids: ids, tag, state: "active", note: "studio_batch_active" },
         });
-        toast(`已为 ${ids.length} 张照片添加并锁定「${tag}」标签`);
+        toast(`已为 ${ids.length} 张照片锁定「${Icons.catLabel(tag)}」`);
         clearSelection();
         await refreshBootstrap();
         await loadPhotos(false);
@@ -1787,9 +2187,9 @@
       try {
         await api("/api/v1/studio/photos/tags/batch", {
           method: "POST",
-          body: { photo_ids: ids, tag, state: "rejected", note: "studio_batch_reject_lock" },
+          body: { photo_ids: ids, tag, state: "rejected", note: "studio_batch_reject" },
         });
-        toast(`已为 ${ids.length} 张照片永久排除误标「${tag}」`);
+        toast(`已排除 ${ids.length} 张照片的「${Icons.catLabel(tag)}」`);
         clearSelection();
         await refreshBootstrap();
         await loadPhotos(false);
@@ -1806,7 +2206,7 @@
           method: "POST",
           body: { photo_ids: ids, run_async: true },
         });
-        toast(`已提交 ${ids.length} 张照片后台重新推理（人工锁定标签自动保留）`);
+        toast(`已提交 ${ids.length} 张照片重新分析`);
         clearSelection();
         await refreshBootstrap();
       } catch (err) {
@@ -1822,7 +2222,7 @@
           method: "POST",
           body: { photo_ids: ids },
         });
-        toast(`已将 ${res.trashed} 张照片移入安全回收站（NAS 原图零修改）`);
+        toast(`已移入回收站 (${res.trashed} 张)`);
         clearSelection();
         await refreshBootstrap();
         await loadPhotos(false);
@@ -1839,7 +2239,7 @@
           method: "POST",
           body: { photo_ids: ids },
         });
-        toast(`已还原 ${res.restored} 张照片至图库`);
+        toast(`已还原 ${res.restored} 张照片`);
         clearSelection();
         await refreshBootstrap();
         await loadPhotos(false);
@@ -1851,15 +2251,13 @@
     $("#btn-batch-purge").addEventListener("click", async () => {
       const ids = Array.from(state.selectedIds);
       if (!ids.length) return;
-      if (!window.confirm(`确定从图库索引中移除这 ${ids.length} 张照片记录吗？（NAS 磁盘原文件保持安全不删除）`)) {
-        return;
-      }
+      if (!window.confirm(`从图库移除这 ${ids.length} 条记录？（不删除磁盘原文件）`)) return;
       try {
         const res = await api("/api/v1/studio/photos/remove", {
           method: "POST",
           body: { photo_ids: ids, delete_disk: false },
         });
-        toast(`已从图库移除 ${res.removed_from_db} 条记录`);
+        toast(`已移除 ${res.removed_from_db} 条记录`);
         clearSelection();
         await refreshBootstrap();
         await loadPhotos(false);
@@ -1870,14 +2268,14 @@
 
     el.btnEmptyTrash.addEventListener("click", async () => {
       if (!state.photos.length) return;
-      if (!window.confirm(`确定清空回收站中的全部 ${state.photos.length} 条记录吗？（不会删除磁盘原图）`)) return;
+      if (!window.confirm(`清空回收站全部 ${state.photos.length} 条记录？（不删除磁盘原文件）`)) return;
       const ids = state.photos.map((p) => p.id);
       try {
         await api("/api/v1/studio/photos/remove", {
           method: "POST",
           body: { photo_ids: ids, delete_disk: false },
         });
-        toast("回收站记录已清空");
+        toast("回收站已清空");
         clearSelection();
         await refreshBootstrap();
         await loadPhotos();
@@ -1886,12 +2284,12 @@
       }
     });
 
-    // 顶栏 0-GPU 秒级重融合 & 运维模型热切换弹窗
+    // 秒级重融合 & 系统设置中心
     const triggerInstantRefuse = async () => {
-      toast("正在重读 taxonomy.yaml 并执行 0-GPU 秒级重融合...");
+      toast("正在刷新分类与地点规则…");
       try {
         const res = await api("/api/v1/admin/refuse", { method: "POST" });
-        toast(`秒级重融合完成：共更新 ${res.refused_photos} 张照片，耗时 ${res.elapsed_sec}s`);
+        toast(`刷新完成：更新 ${res.refused_photos} 张 (${res.elapsed_sec}s)`);
         await refreshBootstrap();
         await loadPhotos(false);
       } catch (err) {
@@ -1906,7 +2304,10 @@
     });
 
     el.btnReanalyzeMenu.addEventListener("click", () => {
-      $("#btn-reanalyze-current-folder").classList.toggle("hidden", state.navMode !== "folder" || !state.activeFolderId);
+      $("#card-reanalyze-current-folder")?.classList.toggle(
+        "hidden",
+        state.navMode !== "folder" || !state.activeFolderId
+      );
       el.reanalyzeModal.classList.remove("hidden");
     });
 
@@ -1917,7 +2318,7 @@
       el.reanalyzeModal.classList.add("hidden");
       try {
         await api(`/api/v1/studio/folders/${state.activeFolderId}/scan`, { method: "POST" });
-        toast("已启动当前文件夹增量扫描任务");
+        toast("已启动当前目录增量扫描");
         await refreshBootstrap();
       } catch (err) {
         toast(err.message);
@@ -1925,14 +2326,14 @@
     });
 
     $("#btn-reanalyze-all").addEventListener("click", async () => {
-      if (!window.confirm("确定对全库照片重新执行 GPU 特征提取与三道门禁融合吗？（人工锁定的正负标签不会丢失）")) return;
+      if (!window.confirm("对全库照片重新执行 GPU 特征提取？（人工锁定的标签与地点不会丢失）")) return;
       el.reanalyzeModal.classList.add("hidden");
       try {
         await api("/api/v1/studio/reanalyze", {
           method: "POST",
           body: { all: true, run_async: true },
         });
-        toast("已启动全库后台重新推理任务");
+        toast("已启动全库重新推理任务");
         await refreshBootstrap();
       } catch (err) {
         toast(err.message);
@@ -1943,7 +2344,7 @@
       const targetModel = el.reindexModelSelect.value;
       if (!targetModel) return;
       el.reanalyzeModal.classList.add("hidden");
-      toast(`已启动「${targetModel}」后台影子重索引（免读 NAS 原盘，复用已有人脸/OCR 框）...`);
+      toast(`已启动「${targetModel}」后台无感热切换…`);
       try {
         await api("/api/v1/admin/reindex", {
           method: "POST",
@@ -1959,7 +2360,7 @@
       }
     });
 
-    // 文件夹添加弹窗
+    // 目录导入弹窗
     $("#btn-open-add-folder").addEventListener("click", openFolderModal);
     $("#btn-empty-add-folder").addEventListener("click", openFolderModal);
     $("#btn-close-folder-modal").addEventListener("click", () => el.folderModal.classList.add("hidden"));
@@ -1970,30 +2371,30 @@
     $("#btn-confirm-add-folder").addEventListener("click", async () => {
       const p = el.folderPathInput.value.trim();
       if (!p) {
-        toast("请输入或选择文件夹路径");
+        toast("请输入或选择目录路径");
         return;
       }
       const btn = $("#btn-confirm-add-folder");
       btn.disabled = true;
-      btn.textContent = "正在提交...";
+      btn.textContent = "提交中…";
       try {
         await api("/api/v1/studio/folders", {
           method: "POST",
           body: { path: p, run_async: true },
         });
         el.folderModal.classList.add("hidden");
-        toast("目录已挂载，正在执行 Pass 1 去重与 Pass 2 GPU 推理...", 4000);
+        toast("目录已导入，后台自动索引中…");
         await refreshBootstrap();
         await loadPhotos();
       } catch (err) {
         toast(err.message);
       } finally {
         btn.disabled = false;
-        btn.textContent = "导入并扫描";
+        btn.textContent = "开始导入";
       }
     });
 
-    // Lightbox 交互
+    // Lightbox 工具栏
     $("#lb-close").addEventListener("click", closeLightbox);
     $("#lb-prev").addEventListener("click", () => {
       if (state.lightboxIndex > 0) openLightbox(state.lightboxIndex - 1);
@@ -2050,7 +2451,7 @@
           method: "POST",
           body: { photo_ids: [p.id], run_async: true },
         });
-        toast("已提交单张照片重新推理");
+        toast("已提交重新分析");
         await refreshBootstrap();
       } catch (err) {
         toast(err.message);
@@ -2066,36 +2467,39 @@
             method: "POST",
             body: { photo_ids: [p.id], delete_disk: false },
           });
-          toast("已从图库移除记录");
+          toast("已移除记录");
         } else {
           await api("/api/v1/studio/photos/trash", {
             method: "POST",
             body: { photo_ids: [p.id] },
           });
-          toast("已移入安全回收站");
+          toast("已移入回收站");
         }
         const nextIdx = state.lightboxIndex;
         await refreshBootstrap();
         await loadPhotos(false);
-        if (state.photos.length === 0) {
-          closeLightbox();
-        } else {
-          openLightbox(Math.min(nextIdx, state.photos.length - 1));
-        }
+        if (state.photos.length === 0) closeLightbox();
+        else openLightbox(Math.min(nextIdx, state.photos.length - 1));
       } catch (err) {
         toast(err.message);
       }
     });
 
-    // 主题切换
+    // 外观切换 + 点击遮罩关闭弹窗
     $("#btn-toggle-theme").addEventListener("click", () => {
       const html = document.documentElement;
       const next = html.getAttribute("data-theme") === "dark" ? "light" : "dark";
       html.setAttribute("data-theme", next);
-      $("#theme-icon").textContent = next === "dark" ? "🌙" : "☀️";
+      $("#theme-icon").innerHTML = Icons.svg(next === "dark" ? "moon" : "sun", 14);
     });
 
-    // 全局键盘快捷键
+    document.querySelectorAll(".modal-backdrop").forEach((backdrop) => {
+      backdrop.addEventListener("click", (e) => {
+        if (e.target === backdrop) backdrop.classList.add("hidden");
+      });
+    });
+
+    // 全局快捷键
     window.addEventListener("keydown", (e) => {
       if (e.target.matches("input, textarea, select")) {
         if (e.key === "Escape") e.target.blur();
@@ -2119,6 +2523,8 @@
         if (!el.folderModal.classList.contains("hidden")) el.folderModal.classList.add("hidden");
         else if (!el.reanalyzeModal.classList.contains("hidden")) el.reanalyzeModal.classList.add("hidden");
         else if (!el.mergeModal.classList.contains("hidden")) el.mergeModal.classList.add("hidden");
+        else if (!el.mergeLocationModal.classList.contains("hidden")) el.mergeLocationModal.classList.add("hidden");
+        else if (!el.assignLocationModal.classList.contains("hidden")) el.assignLocationModal.classList.add("hidden");
         else clearSelection();
       } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a") {
         e.preventDefault();

@@ -66,6 +66,23 @@ class MergePersonsRequest(BaseModel):
     source_ids: list[int]
 
 
+class RenameLocationRequest(BaseModel):
+    name: str
+
+
+class MergeLocationsRequest(BaseModel):
+    target_id: int
+    source_ids: list[int]
+
+
+class AssignPhotoLocationRequest(BaseModel):
+    photo_ids: list[str]
+    location_name: str | None = Field(
+        default=None,
+        description="Target location display name; pass empty/null to unlock back to auto GPS/Trip detection",
+    )
+
+
 class TagDTO(BaseModel):
     tag: str
     confidence: float

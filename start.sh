@@ -8,6 +8,12 @@ HOST="${HOST:-0.0.0.0}"
 # 默认监听 8090 端口（避开本机常驻占用 8080 的 llama-server 服务；可通过 PORT=xxxx 自定义）
 PORT="${PORT:-8090}"
 
+# 屏蔽第三方库在 Jetson 无 PyTorch / Tegra SoC 架构下的无关告警（实际 GPU 加速由 TensorRT 承担）
+export PYTHONWARNINGS="ignore::UserWarning,ignore::FutureWarning,ignore"
+export TRANSFORMERS_VERBOSITY="error"
+export TRANSFORMERS_NO_ADVISORY_WARNINGS="1"
+export ORT_LOG_SEVERITY_LEVEL="3"
+
 if [[ ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
   echo "[ERROR] 未找到虚拟环境 .venv，请先创建虚拟环境并安装依赖。"
   exit 1
@@ -23,8 +29,9 @@ if [[ ! -f "$PROJECT_DIR/data/models/scrfd_10g/det_10g.onnx" ]] \
   "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/download_models.py"
 fi
 
-if ! compgen -G "$PROJECT_DIR/data/models/${ACTIVE_EMB_ID}/prompt_cache_*.npz" > /dev/null; then
-  echo "[INFO] 正在构建/预热 GPU TensorRT FP16 引擎 (${ACTIVE_EMB_ID}) 并预缓存分类提示词向量..."
+if ! compgen -G "$PROJECT_DIR/data/models/${ACTIVE_EMB_ID}/prompt_cache_*.npz" > /dev/null \
+  || ! compgen -G "$PROJECT_DIR/data/models/${ACTIVE_EMB_ID}/onnx/*.engine" > /dev/null; then
+  echo "[INFO] 正在构建/预热 GPU TensorRT FP16 引擎 (${ACTIVE_EMB_ID}) 并预缓存分类提示词向量（首次编译约需 4~8 分钟，请勿关闭终端）..."
   "$PROJECT_DIR/.venv/bin/python" "$PROJECT_DIR/scripts/export_trt.py"
 fi
 

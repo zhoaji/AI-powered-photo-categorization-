@@ -17,6 +17,7 @@ from src.core.calibration import LinearProbeCalibrator
 from src.core.config import AppConfig
 from src.core.db import PhotoDatabase
 from src.core.fusion import FusionEngine
+from src.core.location_cluster import compute_library_locations
 from src.core.person_cluster import SFaceIdentityExtractor
 from src.core.scanner import NASScanner
 from src.core.thumbnails import crop_upper_sky_region, expand_and_crop_face
@@ -90,11 +91,13 @@ class PhotoPipeline:
             thumbs_dir=cfg.resolve_path(cfg.runtime["thumbs_dir"]),
         )
         self.events = PipelineEventBus()
+        self._last_homes: list[dict[str, Any]] = []
 
     def _refresh_global_trips(self) -> dict[str, Any]:
         all_meta = self.db.list_all_photos_metadata()
         travel_cfg = self.cfg.taxonomy.get("travel_rules", {})
         cluster_res = compute_homes_and_trips(all_meta, travel_cfg)
+        self._last_homes = cluster_res["homes"]
         self.db.replace_trips_and_assignments(
             cluster_res["trips"], cluster_res["photo_to_trip"]
         )
@@ -103,6 +106,25 @@ class PhotoPipeline:
             "trips_detected": len(cluster_res["trips"]),
             "trip_photos_assigned": len(cluster_res["photo_to_trip"]),
         }
+
+    def refresh_global_locations(self) -> dict[str, Any]:
+        all_meta = self.db.list_all_photos_metadata()
+        travel_cfg = self.cfg.taxonomy.get("travel_rules", {})
+        if not self._last_homes and all_meta:
+            cluster_res = compute_homes_and_trips(all_meta, travel_cfg)
+            self._last_homes = cluster_res["homes"]
+        trips = self.db.list_trips()
+        active_tags_map = self.db.get_all_active_tags_map()
+        loc_res = compute_library_locations(
+            photos_meta=all_meta,
+            trips=trips,
+            homes=self._last_homes,
+            active_tags_by_pid=active_tags_map,
+            travel_cfg=travel_cfg,
+        )
+        return self.db.apply_computed_locations(
+            loc_res["locations"], loc_res["photo_assignments"]
+        )
 
     def _sync_person_clusters_for_photo(
         self,
@@ -394,6 +416,7 @@ class PhotoPipeline:
             self.events.publish({"type": "job_progress", "job_id": jid, "stage": "pass1_scan", "processed": 0, "total": 0})
             scan_sum = self.scanner.scan_pass1(target_dir)
             trip_sum = self._refresh_global_trips()
+            self.refresh_global_locations()
             self.events.publish(
                 {
                     "type": "scan_pass1_done",
@@ -459,6 +482,7 @@ class PhotoPipeline:
             verifier = self.registry.get_verifier_provider()
             if getattr(verifier, "enabled", False):
                 verifier.unload()
+            loc_sum = self.refresh_global_locations()
 
             elapsed = round(time.perf_counter() - t0, 2)
             summary = {
@@ -474,6 +498,7 @@ class PhotoPipeline:
                     "missing_reconcile": scan_sum.missing_reconcile,
                 },
                 "pass1_trips": trip_sum,
+                "locations": loc_sum,
                 "pass2_gpu_processed": processed,
                 "pass2_errors": infer_errors,
                 "gate3_vlm": vlm_sum,
@@ -554,6 +579,8 @@ class PhotoPipeline:
                         }
                     )
 
+            self.refresh_global_locations()
+
             res = {
                 "job_id": jid,
                 "reanalyzed": processed,
@@ -618,18 +645,20 @@ class PhotoPipeline:
     def refuse_all(self, embedding_model_id: str | None = None) -> dict[str, Any]:
         """Instant sub-second re-fusion across entire library after taxonomy.yaml edits (0 Vision GPU calls)."""
         t0 = time.perf_counter()
-        self.cfg.reload()
+        self.cfg.reload_taxonomy()
         self.registry.refresh_prompt_caches()
         self._refresh_global_trips()
 
         emb_id = embedding_model_id or self.cfg.active_models["embedding"]
         rows = [p for p in self.db.list_all_photos_metadata() if p["status"] == "indexed"]
         updated = self._refuse_photo_rows(rows, emb_id)
+        loc_sum = self.refresh_global_locations()
         res = {
             "status": "ok",
             "embedding_model_id": emb_id,
             "schema_version": self.cfg.schema_version,
             "refused_photos": updated,
+            "locations": loc_sum,
             "elapsed_sec": round(time.perf_counter() - t0, 3),
         }
         self.events.publish({"type": "refuse_completed", "summary": res})

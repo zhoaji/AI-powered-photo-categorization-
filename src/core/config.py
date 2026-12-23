@@ -91,9 +91,12 @@ class AppConfig:
 
         return prompts
 
+    def reload_taxonomy(self) -> None:
+        self.taxonomy = yaml.safe_load(self.taxonomy_cfg_path.read_text(encoding="utf-8"))
+
     def reload(self) -> None:
         self.models = yaml.safe_load(self.models_cfg_path.read_text(encoding="utf-8"))
-        self.taxonomy = yaml.safe_load(self.taxonomy_cfg_path.read_text(encoding="utf-8"))
+        self.reload_taxonomy()
         self.ensure_dirs()
 
 
