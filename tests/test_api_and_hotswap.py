@@ -444,6 +444,58 @@ def test_vlm_json_parser_and_9cat_assist_fusion() -> None:
     assert set(tag_map.keys()) == {"宠物", "风景"}
     assert tag_map["宠物"]["source"] == "vlm_assist"
 
+    # Regression guard: VLM negated reasons, hand-holding-component close-ups, and router back stickers
+    # must NEVER produce false-positive `人物`, `美食/饮品`, or `文档` tags!
+    from src.providers.vlm_provider import _normalize_vlm_tags, sanitize_vlm_tags_with_reason
+
+    assert _normalize_vlm_tags([], raw_text="照片展示电气元件与工具，未包含任何人物、合照或相关类别元素") == []
+    assert (
+        sanitize_vlm_tags_with_reason(
+            ["人物"],
+            reason="照片中可见一只手持电气元件的真人手部，符合人物分类要求。",
+        )
+        == []
+    )
+    assert (
+        sanitize_vlm_tags_with_reason(
+            ["美食/饮品"],
+            reason="照片展示一块电脑主板，属于电子设备类，不符合任何指定分类标签。",
+        )
+        == []
+    )
+    assert (
+        sanitize_vlm_tags_with_reason(
+            ["文档"],
+            reason="照片展示设备背面的产品标签和二维码，属于纸质文件/白板类内容",
+        )
+        == []
+    )
+
+    # Even with a generic reason, SigLIP2 hand-holding-wire negative margin vetoes VLM `人物` when 0 faces exist
+    hand_wire_emb = ScriptedEmbeddingProvider(
+        "test_emb",
+        16,
+        {
+            "close-up of a human hand or fingers holding an electronic component": 4.5,
+            "a real human standing": 0.4,
+        },
+    )
+    res_wire = fusion.fuse_photo(
+        photo_row=photo,
+        global_vec=dummy_vec,
+        signals={
+            "vlm_classify": {
+                "payload": {
+                    "tags": ["人物"],
+                    "reason": "接网线水晶头模块",
+                    "confidence": 0.88,
+                }
+            }
+        },
+        emb_prov=hand_wire_emb,
+    )
+    assert {t["tag"] for t in res_wire.predicted_tags} == set()
+
 
 def test_newspaper_clipping_routed_to_document_and_food_drink_category() -> None:
     cfg = load_config()

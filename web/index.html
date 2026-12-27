@@ -3,28 +3,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NAS Photo Studio · Spatial AI 图库</title>
-  <link rel="stylesheet" href="/css/style.css?v=spatial3d_v3" />
+  <title>NAS Photo Studio · 智能本地图库</title>
+  <link rel="stylesheet" href="/css/style.css?v=apple_hig_v15" />
 </head>
 <body>
-  <!-- Apple Vision Spatial 动态彩色景深环境层（让透明毛玻璃产生真实光学折射） -->
+  <!-- Apple macOS 柔和环境光层（仅衬托悬浮玻璃导航与工具栏，零动态模糊开销） -->
   <div class="spatial-ambient" aria-hidden="true">
     <div class="ambient-mesh"></div>
-    <div class="ambient-photo-glow" id="ambient-photo-glow"></div>
-    <div class="ambient-orb orb-blue"></div>
-    <div class="ambient-orb orb-violet"></div>
-    <div class="ambient-orb orb-cyan"></div>
-    <div class="ambient-orb orb-rose"></div>
   </div>
 
   <div class="app-shell">
-    <!-- 左侧悬浮 3D 液态玻璃导航岛 -->
-    <aside class="sidebar glass-panel-3d" id="sidebar">
+    <!-- 左侧悬浮液态玻璃侧边栏 -->
+    <aside class="sidebar glass-panel-3d" id="sidebar" aria-label="图库导航">
       <div class="brand-header">
-        <div class="brand-logo" data-icon="logo" data-icon-size="19"></div>
+        <div class="brand-logo" data-icon="logo" data-icon-size="19" aria-hidden="true"></div>
         <div class="brand-titles">
           <h1>Photo Studio</h1>
-          <span>Spatial AI 图库</span>
+          <span>智能本地图库</span>
         </div>
       </div>
 
@@ -36,6 +31,11 @@
             <span class="nav-icon tone-blue" data-icon="grid" data-icon-size="15"></span>
             <span class="nav-label">全部照片</span>
             <span class="nav-badge" id="count-all">0</span>
+          </button>
+          <button class="nav-item" data-nav="map" id="nav-map">
+            <span class="nav-icon tone-emerald" data-icon="map" data-icon-size="15"></span>
+            <span class="nav-label">地图足迹</span>
+            <span class="nav-badge" id="count-map">0</span>
           </button>
           <button class="nav-item" data-nav="live" id="nav-live">
             <span class="nav-icon tone-amber" data-icon="live" data-icon-size="15"></span>
@@ -57,6 +57,11 @@
             <span class="nav-label">未分类</span>
             <span class="nav-badge" id="count-untagged">0</span>
           </button>
+          <button class="nav-item" data-nav="duplicates" id="nav-duplicates">
+            <span class="nav-icon tone-amber" data-icon="copy" data-icon-size="15"></span>
+            <span class="nav-label">重复清理</span>
+            <span class="nav-badge" id="count-duplicates">0</span>
+          </button>
           <button class="nav-item nav-trash" data-nav="trash" id="nav-trash">
             <span class="nav-icon tone-rose" data-icon="trash" data-icon-size="15"></span>
             <span class="nav-label">回收站</span>
@@ -77,20 +82,6 @@
           <div id="category-nav-list" class="nav-list"></div>
         </section>
 
-        <!-- 拍摄地点 -->
-        <section class="nav-section">
-          <div class="nav-section-header">
-            <span class="nav-section-title">地点</span>
-            <div class="section-actions">
-              <button class="mini-link-btn" id="btn-unlocated-photos" title="查看未记录地点的照片">未记录</button>
-              <button class="mini-link-btn" id="btn-merge-locations" title="合并同一地方的相册">合并</button>
-            </div>
-          </div>
-          <div id="locations-grid" class="locations-grid">
-            <div class="empty-mini">尚无地点记录</div>
-          </div>
-        </section>
-
         <!-- 人物相册 -->
         <section class="nav-section">
           <div class="nav-section-header">
@@ -104,6 +95,7 @@
           <div id="persons-grid" class="persons-grid">
             <div class="empty-mini">尚无人物聚类</div>
           </div>
+          <button type="button" class="persons-expand-btn hidden" id="btn-toggle-persons-expand"></button>
         </section>
 
         <!-- 存储源 -->
@@ -147,30 +139,31 @@
           </div>
 
           <div class="search-box">
-            <span class="search-icon" data-icon="search" data-icon-size="15"></span>
+            <span class="search-icon" data-icon="search" data-icon-size="15" aria-hidden="true"></span>
             <input
               type="text"
               id="search-input"
+              aria-label="搜索照片"
               placeholder="搜索地点、人物、标签、设备或日期…"
               autocomplete="off"
             />
-            <button class="icon-clear hidden" id="btn-clear-search" title="清空" data-icon="close" data-icon-size="12"></button>
+            <button class="icon-clear hidden" id="btn-clear-search" type="button" title="清空搜索" aria-label="清空搜索" data-icon="close" data-icon-size="12"></button>
           </div>
 
-          <button class="filter-toggle-btn" id="btn-toggle-filters" title="展开分层筛选器">
-            <span data-icon="sliders" data-icon-size="14"></span>
+          <button class="filter-toggle-btn" id="btn-toggle-filters" type="button" title="展开分层筛选器" aria-expanded="false" aria-controls="advanced-filter-panel">
+            <span data-icon="sliders" data-icon-size="14" aria-hidden="true"></span>
             <span>筛选</span>
-            <span class="filter-dot hidden" id="active-filter-dot"></span>
+            <span class="filter-dot hidden" id="active-filter-dot" aria-hidden="true"></span>
           </button>
         </div>
 
         <div class="topbar-right">
           <div class="zoom-control" title="缩略图尺寸">
-            <span class="zoom-label" data-icon="grid" data-icon-size="13"></span>
-            <input type="range" id="grid-size-slider" min="130" max="310" value="200" />
+            <span class="zoom-label" data-icon="grid" data-icon-size="13" aria-hidden="true"></span>
+            <input type="range" id="grid-size-slider" aria-label="缩略图尺寸" min="130" max="310" value="200" />
           </div>
 
-          <select id="sort-select" class="compact-select" title="排序方式">
+          <select id="sort-select" class="compact-select" title="排序方式" aria-label="排序方式">
             <option value="taken_desc">最新拍摄</option>
             <option value="taken_asc">最早拍摄</option>
             <option value="added_desc">最近导入</option>
@@ -178,19 +171,30 @@
             <option value="name_asc">名称 A-Z</option>
           </select>
 
+          <!-- 快慢双系统 VLM 网页快捷状态胶囊 -->
+          <button class="vlm-capsule-btn" id="btn-vlm-capsule" type="button" title="快慢双系统 VLM 开关与按需精审（关闭时自动释放统一内存）">
+            <span class="status-dot off" id="vlm-capsule-dot" aria-hidden="true"></span>
+            <span data-icon="bot" data-icon-size="14" aria-hidden="true"></span>
+            <span id="vlm-capsule-text">双系统: 关</span>
+          </button>
+
           <!-- 引擎状态与设置中心入口 -->
           <div class="model-capsule" id="model-capsule">
-            <span class="status-dot ready" id="model-dot"></span>
+            <span class="status-dot ready" id="model-dot" aria-hidden="true"></span>
             <div class="capsule-info">
               <div class="capsule-title" id="model-status-text">连接引擎…</div>
               <div class="capsule-sub" id="queue-status-text">就绪</div>
             </div>
             <div class="capsule-actions">
-              <button class="capsule-icon-btn" id="btn-instant-refuse" title="秒级刷新分类与地点规则">
-                <span data-icon="zap" data-icon-size="14"></span>
+              <button class="capsule-stop-btn hidden" id="btn-cancel-active-job" type="button" title="立即停止当前扫描或识别任务">
+                <span data-icon="stop" data-icon-size="11" aria-hidden="true"></span>
+                <span>停止</span>
               </button>
-              <button class="capsule-icon-btn capsule-settings-btn" id="btn-reanalyze-menu" title="系统设置与整理向导">
-                <span data-icon="settings" data-icon-size="15"></span>
+              <button class="capsule-icon-btn" id="btn-instant-refuse" type="button" title="秒级刷新分类与地点规则" aria-label="刷新分类与地点规则">
+                <span data-icon="zap" data-icon-size="14" aria-hidden="true"></span>
+              </button>
+              <button class="capsule-icon-btn capsule-settings-btn" id="btn-reanalyze-menu" type="button" title="系统设置与整理向导" aria-label="系统设置与整理向导">
+                <span data-icon="settings" data-icon-size="15" aria-hidden="true"></span>
               </button>
             </div>
           </div>
@@ -285,7 +289,7 @@
         <!-- 第三层：标签快捷组合 -->
         <div class="filter-tab-pane" id="ftab-tags">
           <div class="facets-row" id="facets-tags-row">
-            <span class="facet-title">点选多个标签自动组合筛选</span>
+            <span class="facet-title">组合标签</span>
             <div class="facet-pills" id="facet-tags">
               <span class="empty-mini">暂无分类标签</span>
             </div>
@@ -302,9 +306,112 @@
             <div id="active-chips" class="active-chips"></div>
           </div>
           <div class="view-actions">
+            <button class="ghost-btn hidden" id="btn-back-to-map">
+              <span data-icon="map" data-icon-size="13"></span>
+              <span>返回地图</span>
+            </button>
+            <button class="tactile-btn btn-blue compact-tactile hidden" id="btn-scan-unscanned" title="手动对未扫描的照片执行 AI 特征提取与智能分类">
+              <span data-icon="sparkles" data-icon-size="13"></span>
+              <span id="btn-scan-unscanned-text">开始扫描识别</span>
+            </button>
+            <button class="tactile-btn btn-blue compact-tactile hidden" id="btn-vlm-rescue-untagged" title="仅将未分类照片送入 VLM 慢系统深度识别">
+              <span data-icon="bot" data-icon-size="13"></span>
+              <span>VLM 识别未分类</span>
+            </button>
+            <button class="ghost-btn hidden" id="btn-map-open-pinner" title="在地图上为无 GPS 照片指定城市或直接点选坐标落点">
+              <span data-icon="mapPin" data-icon-size="13"></span>
+              <span id="map-pinner-btn-text">标注未定位照片</span>
+            </button>
+            <button class="ghost-btn hidden" id="btn-map-merge-locs" title="合并相邻或同城地点相册">
+              <span data-icon="merge" data-icon-size="13"></span>
+              <span>合并地点</span>
+            </button>
             <button class="ghost-btn" id="btn-select-all">全选</button>
             <button class="ghost-btn danger-ghost hidden" id="btn-empty-trash">清空回收站</button>
           </div>
+        </div>
+
+        <!-- Immich 风格交互式地图足迹视口 -->
+        <div class="map-viewport hidden" id="map-viewport">
+          <canvas id="photo-map-canvas" class="photo-map-canvas"></canvas>
+          <div id="photo-map-markers" class="photo-map-markers"></div>
+
+          <!-- 左上角浮动地图控制条 -->
+          <div class="map-controls-bar">
+            <button type="button" class="map-ctrl-btn" id="btn-map-zoom-in" title="放大地图" aria-label="放大地图" data-icon="plus" data-icon-size="15"></button>
+            <button type="button" class="map-ctrl-btn" id="btn-map-zoom-out" title="缩小地图" aria-label="缩小地图" data-icon="minus" data-icon-size="15"></button>
+            <div class="map-ctrl-divider"></div>
+            <button type="button" class="map-ctrl-btn" id="btn-map-fit" title="缩放适应全部足迹" aria-label="缩放适应全部足迹" data-icon="compass" data-icon-size="15"></button>
+            <button type="button" class="map-ctrl-btn" id="btn-map-style" title="切换底图图层" aria-label="切换底图图层" data-icon="layers" data-icon-size="15"></button>
+          </div>
+
+          <!-- 顶部已有点位城市快捷飞跃条 -->
+          <div class="map-city-pills" id="map-city-pills"></div>
+
+          <!-- 右下角一键底图切换胶囊 (免 API Key 本地缓存瓦片引擎) -->
+          <div class="map-style-bar" id="map-style-bar">
+            <button type="button" class="map-style-pill active" data-map-style="gaode">中文地图</button>
+            <button type="button" class="map-style-pill" data-map-style="immich">全球清新</button>
+            <button type="button" class="map-style-pill" data-map-style="satellite">卫星实景</button>
+            <button type="button" class="map-style-pill" data-map-style="osm">开源街景</button>
+          </div>
+
+          <!-- 无 GPS 坐标时的引导浮层 -->
+          <div class="map-empty-banner glass-panel-3d hidden" id="map-empty-banner">
+            <span data-icon="globe" data-icon-size="18"></span>
+            <div class="meb-text">
+              <strong>当前照片暂未包含 EXIF 经纬度坐标</strong>
+              <span id="map-empty-banner-sub">点击右侧按钮选择照片，点选城市或直接在地图任意位置点击即可落点生成足迹气泡。</span>
+            </div>
+            <button type="button" class="tactile-btn btn-blue compact-tactile" id="btn-map-banner-pin">
+              <span data-icon="mapPin" data-icon-size="13"></span>
+              <span>立即标注照片</span>
+            </button>
+          </div>
+
+          <!-- 点击地图数量气泡 / 照片圆环后弹出的右侧悬浮照片抽屉 -->
+          <aside class="map-photo-drawer glass-panel-3d hidden" id="map-photo-drawer">
+            <div class="mpd-header">
+              <div class="mpd-title-group">
+                <h3 id="map-drawer-title">地点</h3>
+                <span id="map-drawer-sub">0 张照片</span>
+              </div>
+              <div class="mpd-actions">
+                <button type="button" class="mini-icon-btn" id="btn-map-drawer-zoom" title="放大该区域细分点位" data-icon="maximize" data-icon-size="13"></button>
+                <button type="button" class="mini-icon-btn hidden" id="btn-map-drawer-rename" title="重命名该地点" data-icon="edit" data-icon-size="13"></button>
+                <button type="button" class="ghost-btn compact-ghost" id="btn-map-drawer-grid" title="在全屏照片网格中展开">网格展开</button>
+                <button type="button" class="mini-icon-btn" id="btn-map-drawer-close" title="关闭面板" data-icon="close" data-icon-size="14"></button>
+              </div>
+            </div>
+            <div class="map-drawer-photos" id="map-drawer-photos"></div>
+          </aside>
+
+          <!-- 标注未定位照片的地图落点工作台 -->
+          <aside class="map-pin-drawer glass-panel-3d hidden" id="map-pin-drawer">
+            <div class="mpd-header">
+              <div class="mpd-title-group">
+                <h3>地图落点标注</h3>
+                <span id="map-pin-sel-count">已选 0 张未定位照片</span>
+              </div>
+              <div class="mpd-actions">
+                <button type="button" class="ghost-btn compact-ghost" id="btn-map-pin-select-all">全选</button>
+                <button type="button" class="mini-icon-btn" id="btn-map-pin-close" title="关闭" data-icon="close" data-icon-size="14"></button>
+              </div>
+            </div>
+            <div class="map-pin-thumbs" id="map-pin-thumbs"></div>
+            <div class="map-pin-controls">
+              <div class="insp-label">点选热门城市一键落点，或开启十字准星直接点击地图任意位置：</div>
+              <div class="facet-pills map-quick-cities" id="map-pin-city-pills"></div>
+              <div class="path-input-row" style="margin-bottom:0;margin-top:8px;">
+                <input type="text" id="map-pin-city-input" placeholder="输入城市或地点，如：三亚、杭州、东京…" autocomplete="off" />
+                <button type="button" class="tactile-btn btn-blue compact-tactile" id="btn-map-pin-apply-city">落点</button>
+                <button type="button" class="secondary-btn compact-tactile" id="btn-map-pin-pick-coord" title="开启后直接在地图上单击即可落点">
+                  <span data-icon="crosshair" data-icon-size="13"></span>
+                  <span id="map-pick-coord-label">地图选点</span>
+                </button>
+              </div>
+            </div>
+          </aside>
         </div>
 
         <!-- 60fps 虚拟滚动视口 -->
@@ -330,6 +437,53 @@
             </button>
           </div>
         </div>
+
+        <!-- 重复照片智能检索与三模式合并清理工作台 -->
+        <div class="duplicates-viewport hidden" id="duplicates-viewport">
+          <div class="dup-toolbar">
+            <div class="segmented-tabs">
+              <button type="button" class="seg-tab active" data-dup-mode="strict">精确与高相似</button>
+              <button type="button" class="seg-tab" data-dup-mode="exact">完全相同</button>
+              <button type="button" class="seg-tab" data-dup-mode="burst">含连拍近似</button>
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="ghost-btn compact-ghost hidden" id="btn-dup-restore-ignored" title="将通过「方式2：仅移除图库索引」隐藏的重复文件重新恢复到图库中">
+                <span data-icon="undo" data-icon-size="13"></span>
+                <span id="dup-restore-ignored-label">恢复已隐藏索引</span>
+              </button>
+              <div class="dup-batch-actions" id="dup-batch-actions">
+                <button type="button" class="tactile-btn btn-blue compact-tactile" id="btn-dup-batch-merge-trash" title="方式1：将同组标签与地点合并至保留主图，其余移入回收站（安全无损，随时可还原）">
+                  <span data-icon="merge" data-icon-size="13"></span>
+                  <span>一键合并至回收站 (推荐)</span>
+                </button>
+                <button type="button" class="secondary-btn compact-tactile" id="btn-dup-batch-unlink" title="方式2：合并元数据后仅从图库隐藏多余记录，不进回收站且不删磁盘原文件">
+                  <span>一键仅移除索引</span>
+                </button>
+                <button type="button" class="danger-outline-btn compact-tactile" id="btn-dup-batch-delete-disk" title="方式3：合并元数据后彻底删除磁盘上的冗余副本以释放空间">
+                  <span data-icon="trash" data-icon-size="13"></span>
+                  <span id="dup-batch-delete-label">彻底删除磁盘副本</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="dup-strategy-banner">
+            <div class="dup-strat-item">
+              <b>方式 1 · 智能合并至回收站</b>
+              <span>汇总同组标签与 GPS 地点至主图，冗余进回收站（不删原文件）</span>
+            </div>
+            <div class="dup-strat-item">
+              <b>方式 2 · 仅移除图库索引</b>
+              <span>保留多目录磁盘备份文件不动，仅在图库中隐藏冗余条目</span>
+            </div>
+            <div class="dup-strat-item">
+              <b>方式 3 · 物理删除磁盘副本</b>
+              <span>汇总标签与地点后，永久删除磁盘多余文件直接释放存储空间</span>
+            </div>
+          </div>
+
+          <div class="dup-groups-list" id="dup-groups-list"></div>
+        </div>
       </div>
 
       <!-- 底部悬浮 3D 玻璃多选操作舱 -->
@@ -349,6 +503,10 @@
             <span data-icon="mapPin" data-icon-size="14"></span>
             <span>设地点</span>
           </button>
+          <button class="dock-btn" id="btn-batch-vlm" title="仅对所选照片调用 VLM 慢系统深度识别">
+            <span data-icon="bot" data-icon-size="14"></span>
+            <span>VLM 精审</span>
+          </button>
           <button class="dock-btn" id="btn-batch-reanalyze" title="重新分析选中照片">
             <span data-icon="refresh" data-icon-size="14"></span>
             <span>重分析</span>
@@ -359,13 +517,13 @@
           </button>
         </div>
         <div class="dock-actions hidden" id="dock-trash-actions">
-          <button class="dock-btn dock-restore" id="btn-batch-restore">
+          <button class="dock-btn dock-restore" id="btn-batch-restore" title="恢复回图库（原文件未受损）">
             <span data-icon="undo" data-icon-size="14"></span>
             <span>还原</span>
           </button>
-          <button class="dock-btn dock-danger" id="btn-batch-purge" title="从图库移除索引记录">
-            <span data-icon="close" data-icon-size="14"></span>
-            <span>移除记录</span>
+          <button class="dock-btn dock-danger" id="btn-batch-purge" title="从磁盘永久删除所选回收站照片（未选中的回收站照片不会删除）">
+            <span data-icon="trash" data-icon-size="14"></span>
+            <span>彻底删除</span>
           </button>
         </div>
         <button class="dock-close" id="btn-clear-selection" title="取消选择 (Esc)">取消</button>
@@ -374,36 +532,37 @@
   </div>
 
   <!-- 沉浸式空间大图查看器 (Lightbox) -->
-  <div class="lightbox hidden" id="lightbox">
+  <div class="lightbox hidden" id="lightbox" role="dialog" aria-modal="true" aria-label="照片大图预览">
     <div class="lightbox-main">
       <div class="lightbox-topbar glass-panel-3d">
         <div class="lb-title-wrap">
           <span class="lb-filename" id="lb-filename">IMG_0001.JPG</span>
           <span class="lb-badge hidden" id="lb-format-badge">JPG</span>
-          <button class="lb-live-btn hidden" id="lb-live-btn" title="播放实况 (空格键)">
-            <span data-icon="live" data-icon-size="14"></span>
+          <button class="lb-live-btn hidden" id="lb-live-btn" type="button" title="播放实况 (空格键)">
+            <span data-icon="live" data-icon-size="14" aria-hidden="true"></span>
             <span>LIVE</span>
           </button>
         </div>
         <div class="lb-toolbar">
-          <button class="lb-icon-btn" id="lb-zoom-out" title="缩小" data-icon="minus" data-icon-size="14"></button>
+          <button class="lb-icon-btn" id="lb-zoom-out" type="button" title="缩小" aria-label="缩小" data-icon="minus" data-icon-size="14"></button>
           <span class="lb-zoom-text" id="lb-zoom-text">100%</span>
-          <button class="lb-icon-btn" id="lb-zoom-in" title="放大" data-icon="plus" data-icon-size="14"></button>
-          <button class="lb-icon-btn" id="lb-zoom-reset" title="适应窗口">适应</button>
-          <button class="lb-icon-btn" id="lb-reanalyze-one" title="重新分析" data-icon="refresh" data-icon-size="14"></button>
-          <button class="lb-icon-btn lb-trash-btn" id="lb-delete-one" title="移入回收站" data-icon="trash" data-icon-size="14"></button>
-          <button class="lb-icon-btn active" id="lb-toggle-info" title="切换详情栏" data-icon="info" data-icon-size="15"></button>
-          <button class="lb-icon-btn lb-close-btn" id="lb-close" title="关闭 (Esc)" data-icon="close" data-icon-size="15"></button>
+          <button class="lb-icon-btn" id="lb-zoom-in" type="button" title="放大" aria-label="放大" data-icon="plus" data-icon-size="14"></button>
+          <button class="lb-icon-btn" id="lb-zoom-reset" type="button" title="适应窗口">适应</button>
+          <button class="lb-icon-btn" id="lb-vlm-one" type="button" title="调用 VLM 慢系统深度识别此照片" aria-label="VLM 深度识别" data-icon="bot" data-icon-size="14"></button>
+          <button class="lb-icon-btn" id="lb-reanalyze-one" type="button" title="重新分析" aria-label="重新分析" data-icon="refresh" data-icon-size="14"></button>
+          <button class="lb-icon-btn lb-trash-btn" id="lb-delete-one" type="button" title="移入回收站" aria-label="移入回收站" data-icon="trash" data-icon-size="14"></button>
+          <button class="lb-icon-btn active" id="lb-toggle-info" type="button" title="切换详情栏" aria-label="切换详情栏" data-icon="info" data-icon-size="15"></button>
+          <button class="lb-icon-btn lb-close-btn" id="lb-close" type="button" title="关闭 (Esc)" aria-label="关闭预览" data-icon="close" data-icon-size="15"></button>
         </div>
       </div>
 
       <div class="lightbox-stage" id="lightbox-stage">
-        <button class="lb-nav lb-prev" id="lb-prev" title="上一张 (←)" data-icon="chevronLeft" data-icon-size="24"></button>
+        <button class="lb-nav lb-prev" id="lb-prev" type="button" title="上一张 (←)" aria-label="上一张" data-icon="chevronLeft" data-icon-size="24"></button>
         <div class="lb-media-wrap" id="lb-media-wrap">
-          <img id="lb-image" alt="预览" draggable="false" />
+          <img id="lb-image" alt="预览" draggable="false" decoding="async" />
           <video id="lb-live-video" class="hidden" playsinline preload="metadata"></video>
         </div>
-        <button class="lb-nav lb-next" id="lb-next" title="下一张 (→)" data-icon="chevronRight" data-icon-size="24"></button>
+        <button class="lb-nav lb-next" id="lb-next" type="button" title="下一张 (→)" aria-label="下一张" data-icon="chevronRight" data-icon-size="24"></button>
       </div>
     </div>
 
@@ -465,14 +624,14 @@
   </div>
 
   <!-- 分步引导式目录导入弹窗 -->
-  <div class="modal-backdrop hidden" id="folder-modal">
+  <div class="modal-backdrop hidden" id="folder-modal" role="dialog" aria-modal="true" aria-labelledby="folder-modal-title">
     <div class="modal-card glass-panel-3d">
       <div class="modal-header">
         <div>
-          <h3>导入照片目录</h3>
-          <span class="modal-subtitle">只读挂载 · 自动配对实况与去重索引</span>
+          <h3 id="folder-modal-title">导入照片目录</h3>
+          <span class="modal-subtitle">只读挂载 · 导入后立即可浏览全部照片，扫描识别由您手动开启</span>
         </div>
-        <button class="icon-btn" id="btn-close-folder-modal" data-icon="close" data-icon-size="16"></button>
+        <button class="icon-btn" id="btn-close-folder-modal" type="button" aria-label="关闭弹窗" data-icon="close" data-icon-size="16"></button>
       </div>
       <div class="modal-body">
         <div class="step-label">1. 选择快捷位置或逐级点选目录</div>
@@ -486,28 +645,30 @@
             </button>
             <span class="fs-current-path" id="fs-current-path">/home/nvidia</span>
             <span class="fs-img-hint" id="fs-img-hint"></span>
+            <button type="button" class="danger-outline-btn compact-tactile hidden" id="btn-cancel-fs-browse" title="停止读取当前慢速目录">停止读取</button>
           </div>
           <div class="fs-dir-list" id="fs-dir-list"></div>
         </div>
 
-        <div class="step-label" style="margin-top: 14px;">2. 确认路径并开始扫描</div>
+        <div class="step-label" style="margin-top: 14px;">2. 确认挂载路径（大目录自动切换后台渐进载入，随时可手动停止）</div>
         <div class="path-input-row" style="margin-bottom: 0;">
           <input type="text" id="folder-path-input" placeholder="/mnt/nas/photos 或本地相册路径" />
-          <button class="tactile-btn btn-blue" id="btn-confirm-add-folder">开始导入</button>
+          <button type="button" class="danger-outline-btn hidden" id="btn-cancel-folder-load">停止载入</button>
+          <button class="tactile-btn btn-blue" id="btn-confirm-add-folder">导入目录</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- 双栏多层系统设置与整理向导弹窗 (参考 Mulitiple_model_UI.html 两栏空间面板) -->
-  <div class="modal-backdrop hidden" id="reanalyze-modal">
+  <!-- 双栏多层系统设置与整理向导弹窗 -->
+  <div class="modal-backdrop hidden" id="reanalyze-modal" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
     <div class="modal-card glass-panel-3d modal-settings">
       <div class="modal-header">
         <div>
-          <h3>系统设置与整理中心</h3>
+          <h3 id="settings-modal-title">系统设置与整理中心</h3>
           <span class="modal-subtitle">人工锁定的标签与地点在重算或换模型时永久保留</span>
         </div>
-        <button class="icon-btn" id="btn-close-reanalyze-modal" data-icon="close" data-icon-size="16"></button>
+        <button class="icon-btn" id="btn-close-reanalyze-modal" type="button" aria-label="关闭设置" data-icon="close" data-icon-size="16"></button>
       </div>
 
       <div class="settings-layout">
@@ -515,6 +676,10 @@
           <button type="button" class="settings-nav-item active" data-settings-tab="stab-maint">
             <span data-icon="zap" data-icon-size="15"></span>
             <span>索引维护</span>
+          </button>
+          <button type="button" class="settings-nav-item" data-settings-tab="stab-vlm">
+            <span data-icon="bot" data-icon-size="15"></span>
+            <span>快慢双系统</span>
           </button>
           <button type="button" class="settings-nav-item" data-settings-tab="stab-engine">
             <span data-icon="cpu" data-icon-size="15"></span>
@@ -527,6 +692,58 @@
         </div>
 
         <div class="settings-content-area">
+          <!-- Tab: 快慢双系统 (SigLIP2 快系统 + LFM3-Omni-2B 按需慢系统 + 在线自学习) -->
+          <div class="settings-tab-pane" id="stab-vlm">
+            <div class="guided-action-card vlm-power-card">
+              <div class="gac-info">
+                <div class="gac-title-row">
+                  <span class="gac-title">快慢双系统 VLM 大模型 (LFM3-Omni-2B)</span>
+                  <span class="vlm-state-pill off" id="vlm-status-badge">已关闭 · 0 内存占用</span>
+                </div>
+                <div class="gac-desc">
+                  开启后<strong>不会</strong>将全库照片丢入 VLM；仅对您指定的照片或「未分类」照片按需深度识别。关闭开关后后台自动卸载模型并释放统一内存。
+                </div>
+              </div>
+              <button type="button" class="tactile-btn btn-blue" id="btn-toggle-vlm-power">开启双系统</button>
+            </div>
+
+            <div class="engine-metrics-card">
+              <div class="metric-item">
+                <span class="metric-label">VLM 服务端点</span>
+                <strong id="vlm-endpoint-text">http://127.0.0.1:8080</strong>
+              </div>
+              <div class="metric-item">
+                <span class="metric-label">当前可用统一内存</span>
+                <strong id="vlm-mem-avail">—</strong>
+              </div>
+            </div>
+
+            <div class="guided-action-card">
+              <div class="gac-info">
+                <div class="gac-title">对「未分类」照片执行 VLM 深度补救</div>
+                <div class="gac-desc" id="vlm-untagged-count-hint">仅扫描当前未归入任何分类的疑难照片，不影响已分类照片。</div>
+              </div>
+              <button type="button" class="secondary-btn" id="btn-settings-vlm-untagged">识别未分类</button>
+            </div>
+
+            <label class="vlm-checkbox-row">
+              <input type="checkbox" id="chk-vlm-auto-untagged" />
+              <span>新导入目录时，若双系统已开启，仅对快系统无法判定的「未分类」照片自动调用 VLM 兜底</span>
+            </label>
+
+            <div class="guided-action-card">
+              <div class="gac-info">
+                <div class="gac-title-row">
+                  <span class="gac-title">个人在线自学习探针 (0 额外显存)</span>
+                  <span class="vlm-state-pill ready" id="probe-status-badge">在线自学习</span>
+                </div>
+                <div class="gac-desc" id="probe-status-desc">
+                  当您手动添加或排除任意照片标签时，自动利用 1152 维视觉特征训练个人偏好原型与逻辑回归分类头。
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- Tab 1: 索引维护 -->
           <div class="settings-tab-pane active" id="stab-maint">
             <div class="guided-action-card">
@@ -609,14 +826,14 @@
   </div>
 
   <!-- 人物合并弹窗 -->
-  <div class="modal-backdrop hidden" id="merge-modal">
+  <div class="modal-backdrop hidden" id="merge-modal" role="dialog" aria-modal="true" aria-labelledby="merge-person-title">
     <div class="modal-card glass-panel-3d">
       <div class="modal-header">
         <div>
-          <h3>合并同一人物</h3>
+          <h3 id="merge-person-title">合并同一人物</h3>
           <span class="modal-subtitle">依次点选 2 个及以上头像，将归并至首个选中人物</span>
         </div>
-        <button class="icon-btn" id="btn-close-merge-modal" data-icon="close" data-icon-size="16"></button>
+        <button class="icon-btn" id="btn-close-merge-modal" type="button" aria-label="关闭弹窗" data-icon="close" data-icon-size="16"></button>
       </div>
       <div class="modal-body">
         <div class="merge-persons-grid" id="merge-persons-grid"></div>
@@ -629,14 +846,14 @@
   </div>
 
   <!-- 地点合并弹窗 -->
-  <div class="modal-backdrop hidden" id="merge-location-modal">
+  <div class="modal-backdrop hidden" id="merge-location-modal" role="dialog" aria-modal="true" aria-labelledby="merge-loc-title">
     <div class="modal-card glass-panel-3d">
       <div class="modal-header">
         <div>
-          <h3>合并地点相册</h3>
+          <h3 id="merge-loc-title">合并地点相册</h3>
           <span class="modal-subtitle">依次点选 2 个及以上地点，将归并至首个选中地点</span>
         </div>
-        <button class="icon-btn" id="btn-close-merge-location-modal" data-icon="close" data-icon-size="16"></button>
+        <button class="icon-btn" id="btn-close-merge-location-modal" type="button" aria-label="关闭弹窗" data-icon="close" data-icon-size="16"></button>
       </div>
       <div class="modal-body">
         <div class="merge-locations-grid" id="merge-locations-grid"></div>
@@ -649,14 +866,14 @@
   </div>
 
   <!-- 指定 / 修改照片地点弹窗 -->
-  <div class="modal-backdrop hidden" id="assign-location-modal">
+  <div class="modal-backdrop hidden" id="assign-location-modal" role="dialog" aria-modal="true" aria-labelledby="assign-location-title">
     <div class="modal-card glass-panel-3d modal-compact">
       <div class="modal-header">
         <div>
           <h3 id="assign-location-title">设置拍摄地点</h3>
           <span class="modal-subtitle" id="assign-location-desc">点选已有相册或输入新地点名称</span>
         </div>
-        <button class="icon-btn" id="btn-close-assign-location" data-icon="close" data-icon-size="16"></button>
+        <button class="icon-btn" id="btn-close-assign-location" type="button" aria-label="关闭弹窗" data-icon="close" data-icon-size="16"></button>
       </div>
       <div class="modal-body">
         <div class="path-input-row">
@@ -681,9 +898,10 @@
   </div>
 
   <!-- 轻提示 Toast -->
-  <div class="toast-container" id="toast-container"></div>
+  <div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
 
-  <script src="/js/icons.js?v=spatial3d_v3"></script>
-  <script src="/js/app.js?v=spatial3d_v3"></script>
+  <script src="/js/icons.js?v=apple_hig_v15"></script>
+  <script src="/js/photo_map.js?v=apple_hig_v15"></script>
+  <script src="/js/app.js?v=apple_hig_v15"></script>
 </body>
 </html>

@@ -42,7 +42,15 @@ class ReindexRequest(BaseModel):
 
 class AddFolderRequest(BaseModel):
     path: str
+    auto_scan: bool = Field(
+        default=False,
+        description="False (default): mount & instantly list photos for viewing without AI scanning; True: also launch Pass-1/Pass-2 scan",
+    )
     run_async: bool = True
+
+
+class CancelJobRequest(BaseModel):
+    job_id: str | None = Field(default=None, description="Specific job_id to cancel, or None to cancel all active jobs")
 
 
 class PhotoIdsRequest(BaseModel):
@@ -79,8 +87,40 @@ class AssignPhotoLocationRequest(BaseModel):
     photo_ids: list[str]
     location_name: str | None = Field(
         default=None,
-        description="Target location display name; pass empty/null to unlock back to auto GPS/Trip detection",
+        description="Target location display name; pass empty/null without lat/lon to unlock back to auto GPS/Trip detection",
     )
+    lat: float | None = Field(default=None, description="Optional latitude when pinning directly on Map")
+    lon: float | None = Field(default=None, description="Optional longitude when pinning directly on Map")
+
+
+class VLMToggleRequest(BaseModel):
+    enabled: bool = Field(..., description="Enable (load/start) or Disable (stop & release unified memory) VLM slow-brain")
+    auto_fallback_untagged: bool | None = Field(
+        default=None,
+        description="Whether new folder scans automatically send untagged photos to VLM (default False: user triggers manually)",
+    )
+
+
+class VLMAnalyzeRequest(BaseModel):
+    scope: Literal["untagged", "selected"] = Field(
+        default="untagged",
+        description="'untagged' analyzes only unclassified photos; 'selected' analyzes user-picked photo_ids",
+    )
+    photo_ids: list[str] | None = None
+    run_async: bool = True
+
+
+class DuplicateGroupResolutionItem(BaseModel):
+    keep_key: str = Field(..., description="Primary item key to keep ('file:<id>' or 'photo:<photo_id>')")
+    drop_keys: list[str] = Field(..., description="Redundant item keys in the group to merge/remove")
+
+
+class ResolveDuplicatesRequest(BaseModel):
+    strategy: Literal["smart_merge_trash", "unlink_library_only", "delete_disk_duplicates"] = Field(
+        default="smart_merge_trash",
+        description="1: merge metadata & move redundant to trash; 2: merge metadata & unlink from library only; 3: merge metadata & delete redundant disk files",
+    )
+    groups: list[DuplicateGroupResolutionItem]
 
 
 class TagDTO(BaseModel):

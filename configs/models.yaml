@@ -56,7 +56,7 @@ providers:
     fp16: true
     batch_size: 4
     max_seq_len: 64
-    zero_shot_bias_offset: 12.0
+    zero_shot_bias_offset: 12.2
     unload_text_tower_after_cache: true
 
   scrfd_10g_fp16:
@@ -88,11 +88,16 @@ providers:
   ollama_vlm_verifier:
     type: "ollama_vlm"
     transport: "http"
-    api_style: "ollama"          # 支持 "ollama" (/api/chat) 或 "openai" (/v1/chat/completions，兼容 llama-server)
-    endpoint: "http://127.0.0.1:11434"
-    model_name: "qwen3-vl:4b"
-    assist_mode: "untagged_and_borderline"  # "off" | "untagged_and_borderline" | "all"
+    api_style: "openai"          # 支持 "openai" (llama-server LFM3-Omni-2B) 或 "ollama" (/api/chat)
+    endpoint: "http://127.0.0.1:8080"
+    model_name: "lfm3-omni-2b"
+    repo_dir: "/home/nvidia/Desktop/LFM3-Omni-2B/LFM3-Omni-2B-with-Kokoro-82M-main"
+    run_script: "scripts/run-model.sh"
+    ollama_endpoint: "http://127.0.0.1:11434"
+    ollama_model: "qwen3-vl:4b"
+    assist_mode: "manual_only"   # "manual_only" (网页按需选未分类/指定图) | "untagged_and_borderline"
+    auto_fallback_untagged: false
     borderline_conf_thresh: 0.72
-    enabled: false               # 按需开启 VLM 辅助复核/9类兜底；开启后 keep_alive=0s 用完即卸载
+    enabled: false               # 可在网页端一键开启/关闭快慢双系统；关闭时自动停止并释放统一内存
     keep_alive: "0s"
-    timeout_sec: 45
+    timeout_sec: 55

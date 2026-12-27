@@ -19,8 +19,8 @@ from src.core.db import PhotoDatabase
 from src.core.fusion import FusionEngine
 from src.core.location_cluster import compute_library_locations
 from src.core.person_cluster import SFaceIdentityExtractor
-from src.core.scanner import NASScanner
-from src.core.thumbnails import crop_upper_sky_region, expand_and_crop_face
+from src.core.scanner import NASScanner, ScanCancelledError, normalize_fs_path
+from src.core.thumbnails import crop_upper_sky_region, expand_and_crop_face, prepare_cached_images
 from src.core.trip_cluster import compute_homes_and_trips
 from src.core.vector_store import VectorStore
 from src.providers.registry import ModelRegistry
@@ -92,6 +92,188 @@ class PhotoPipeline:
         )
         self.events = PipelineEventBus()
         self._last_homes: list[dict[str, Any]] = []
+        self._cancel_lock = threading.Lock()
+        self._cancelled_jobs: set[str] = set()
+        self._cancelled_paths: set[str] = set()
+
+    def clear_path_cancellation(self, folder_path: str) -> None:
+        pfx = normalize_fs_path(folder_path).rstrip("/")
+        with self._cancel_lock:
+            self._cancelled_paths.discard(pfx)
+
+    def cancel_job(self, job_id: str | None = None) -> list[str]:
+        """Cooperatively cancel a specific running job or all currently running jobs."""
+        cancelled_ids: list[str] = []
+        running = self.db.list_running_jobs()
+        with self._cancel_lock:
+            if job_id:
+                self._cancelled_jobs.add(job_id)
+                cancelled_ids.append(job_id)
+            else:
+                for jr in running:
+                    jid = jr["job_id"]
+                    self._cancelled_jobs.add(jid)
+                    cancelled_ids.append(jid)
+
+        for jid in cancelled_ids:
+            self.db.update_job(jid, status="cancelled", detail={"cancelled": True})
+            self.events.publish({"type": "job_cancelled", "job_id": jid})
+        return cancelled_ids
+
+    def cancel_jobs_for_path(self, folder_path: str) -> list[str]:
+        """Immediately mark a removed folder path as cancelled and interrupt any running jobs touching it."""
+        pfx = normalize_fs_path(folder_path).rstrip("/")
+        running = self.db.list_running_jobs()
+        cancelled_ids: list[str] = []
+        with self._cancel_lock:
+            self._cancelled_paths.add(pfx)
+            for jr in running:
+                tp = str(jr.get("target_path") or "").rstrip("/")
+                if not tp or tp == pfx or tp.startswith(f"{pfx}/") or pfx.startswith(f"{tp}/"):
+                    jid = jr["job_id"]
+                    self._cancelled_jobs.add(jid)
+                    cancelled_ids.append(jid)
+
+        for jid in cancelled_ids:
+            self.db.update_job(jid, status="cancelled", detail={"cancelled": True, "reason": "folder_removed"})
+            self.events.publish({"type": "job_cancelled", "job_id": jid})
+        return cancelled_ids
+
+    def is_cancelled(self, job_id: str | None = None, target_path: str | None = None) -> bool:
+        norm_tp = normalize_fs_path(target_path).rstrip("/") if target_path else ""
+        with self._cancel_lock:
+            if job_id and job_id in self._cancelled_jobs:
+                return True
+            if norm_tp:
+                for cp in self._cancelled_paths:
+                    if norm_tp == cp or norm_tp.startswith(f"{cp}/"):
+                        return True
+        return False
+
+    def fast_mount_folder(self, target_dir: str | Path) -> dict[str, Any]:
+        """Synchronous full folder discovery (used when caller passes run_async=False)."""
+        resolved = normalize_fs_path(target_dir)
+        self.clear_path_cancellation(resolved)
+        disc = self.scanner.fast_discover_folder(
+            resolved,
+            should_cancel=lambda: self.is_cancelled(target_path=resolved),
+        )
+        self.events.publish(
+            {
+                "type": "folder_mounted",
+                "root_path": resolved,
+                "discovered": disc["discovered_files"],
+                "newly_registered": disc["newly_registered"],
+            }
+        )
+        return disc
+
+    def mount_folder_progressive(
+        self,
+        target_dir: str | Path,
+        sync_budget_sec: float = 0.45,
+    ) -> dict[str, Any]:
+        """
+        Non-Blocking Time-Budgeted Progressive Folder Mount:
+        - Normal folders finish 100% synchronously within `sync_budget_sec` (<0.45s).
+        - Huge / slow SMB directories with tens of thousands of mixed files return immediately at 0.45s
+          so the UI modal never freezes at '载入中…', while continuing discovery in a cancellable background
+          `discover` job that streams photos into the gallery and can be manually stopped with 1 click!
+        """
+        resolved = normalize_fs_path(target_dir)
+        self.clear_path_cancellation(resolved)
+        self.db.add_or_get_folder(resolved, Path(resolved).name or resolved)
+
+        jid = f"discover_{uuid.uuid4().hex[:10]}"
+        self.db.create_job(jid, "discover", target_path=resolved)
+
+        done_ev = threading.Event()
+        holder: dict[str, Any] = {"discovered": 0, "newly_registered": 0, "result": None, "error": None, "cancelled": False}
+
+        def _on_batch(disc_cnt: int, new_cnt: int) -> None:
+            holder["discovered"] = disc_cnt
+            holder["newly_registered"] = new_cnt
+            self.db.update_job(jid, processed_items=disc_cnt, total_items=0)
+            self.events.publish(
+                {
+                    "type": "job_progress",
+                    "job_id": jid,
+                    "stage": "discover",
+                    "target_path": resolved,
+                    "processed": disc_cnt,
+                    "total": 0,
+                }
+            )
+            self.events.publish(
+                {
+                    "type": "folder_mounted",
+                    "root_path": resolved,
+                    "discovered": disc_cnt,
+                    "newly_registered": new_cnt,
+                }
+            )
+
+        def _worker() -> None:
+            try:
+                disc = self.scanner.fast_discover_folder(
+                    resolved,
+                    should_cancel=lambda: self.is_cancelled(jid, resolved)
+                    or not self.db.is_path_under_mounted_folders(resolved),
+                    on_batch=_on_batch,
+                )
+                holder["result"] = disc
+                self.db.update_job(
+                    jid,
+                    status="completed",
+                    processed_items=disc["discovered_files"],
+                    total_items=disc["discovered_files"],
+                    detail=disc,
+                )
+                self.events.publish({"type": "job_completed", "job_id": jid, "summary": disc})
+            except ScanCancelledError as c_exc:
+                holder["cancelled"] = True
+                info = {"job_id": jid, "status": "cancelled", "discovered_files": holder["discovered"], "reason": str(c_exc)}
+                self.db.update_job(jid, status="cancelled", processed_items=holder["discovered"], detail=info)
+                self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": info})
+            except Exception as exc:
+                holder["error"] = str(exc)
+                self.db.update_job(jid, status="failed", detail={"error": str(exc)})
+                self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
+            finally:
+                done_ev.set()
+
+        t = threading.Thread(target=_worker, name=f"discover-{jid}", daemon=True)
+        t.start()
+
+        finished_fast = done_ev.wait(timeout=max(0.05, sync_budget_sec))
+        if finished_fast:
+            if holder["error"]:
+                raise RuntimeError(holder["error"])
+            if holder["cancelled"]:
+                return {
+                    "status": "cancelled",
+                    "job_id": jid,
+                    "background": False,
+                    "discovery": {"discovered_files": holder["discovered"], "newly_registered": holder["newly_registered"]},
+                }
+            return {
+                "status": "mounted",
+                "job_id": jid,
+                "background": False,
+                "discovery": holder["result"],
+            }
+
+        # Still running on a huge / slow SMB directory -> return immediately without blocking the modal!
+        return {
+            "status": "discovering",
+            "job_id": jid,
+            "background": True,
+            "discovery": {
+                "root_path": resolved,
+                "discovered_files": holder["discovered"],
+                "newly_registered": holder["newly_registered"],
+            },
+        }
 
     def _refresh_global_trips(self) -> dict[str, Any]:
         all_meta = self.db.list_all_photos_metadata()
@@ -199,12 +381,51 @@ class PhotoPipeline:
         embedding_model_id: str | None = None,
         apply_tags_to_active: bool = True,
         force_recompute: bool = False,
+        require_mounted_folder: bool = False,
     ) -> dict[str, Any]:
         """Run GPU signals extraction (reusing already-computed signals) and optionally apply fused tags."""
         pid = photo_row["photo_id"]
+        if require_mounted_folder and not self.db.photo_has_active_file(pid, require_mounted_folder=True):
+            raise ScanCancelledError(f"Photo unmounted before inference: {pid}")
+
         work_path = photo_row.get("work_img_path")
         if not work_path or not Path(work_path).exists():
-            raise FileNotFoundError(f"Working image missing for {pid}: {work_path}")
+            # On-the-fly prepare working cache if user selected an unscanned photo directly for analysis
+            src_file = self.db.get_photo_primary_file_path(pid)
+            if src_file and Path(src_file).is_file():
+                rt = self.cfg.runtime
+                prepared = prepare_cached_images(
+                    photo_id=pid,
+                    file_path=src_file,
+                    work_cache_dir=self.cfg.resolve_path(rt["work_cache_dir"]),
+                    thumbs_dir=self.cfg.resolve_path(rt["thumbs_dir"]),
+                    work_max_edge=int(rt.get("work_max_edge", 1280)),
+                    long_image_ratio_thresh=float(rt.get("long_image_ratio_thresh", 2.2)),
+                    long_image_min_short_edge=int(rt.get("long_image_min_short_edge", 720)),
+                    thumb_max_edge=int(rt.get("thumb_max_edge", 384)),
+                    webp_quality=int(rt.get("webp_quality", 82)),
+                )
+                self.db.update_lazy_media_cache(
+                    pid,
+                    width=prepared.orig_width,
+                    height=prepared.orig_height,
+                    mime_type=prepared.mime_type,
+                    thumb_path=prepared.thumb_path,
+                    work_img_path=prepared.work_img_path,
+                )
+                work_path = prepared.work_img_path
+                photo_row = {
+                    **photo_row,
+                    "width": prepared.orig_width,
+                    "height": prepared.orig_height,
+                    "work_img_path": prepared.work_img_path,
+                    "upper_img_path": prepared.upper_img_path,
+                    "mid_img_path": prepared.mid_img_path,
+                    "thumb_path": prepared.thumb_path,
+                    "is_long_image": int(prepared.is_long_image),
+                }
+            else:
+                raise FileNotFoundError(f"Working image missing for {pid}: {work_path}")
 
         emb_id = embedding_model_id or self.cfg.active_models["embedding"]
         face_id = self.cfg.active_models["face"]
@@ -328,19 +549,12 @@ class PhotoPipeline:
             pid, decision.predicted_tags, schema_version=self.cfg.schema_version
         )
 
-        # Optional Gate 3 / 9-Category VLM Assist for untagged or borderline photos
+        # Optional Fast/Slow Dual-System VLM Assist during scan ONLY when both enabled & auto_fallback_untagged are True
         verifier = self.registry.get_verifier_provider()
-        if getattr(verifier, "enabled", False):
-            assist_mode = str(getattr(verifier, "assist_mode", "untagged_and_borderline")).lower()
+        if getattr(verifier, "enabled", False) and getattr(verifier, "auto_fallback_untagged", False):
             borderline_thresh = float(getattr(verifier, "borderline_conf_thresh", 0.72))
             max_conf = max((float(t["confidence"]) for t in applied), default=0.0)
-            should_assist = (
-                assist_mode == "all"
-                or (
-                    assist_mode == "untagged_and_borderline"
-                    and (len(applied) == 0 or max_conf < borderline_thresh)
-                )
-            )
+            should_assist = len(applied) == 0 or max_conf < borderline_thresh
             if should_assist and (
                 force_recompute or not self.db.has_signal(pid, "vlm_classify", verifier.model_id)
             ):
@@ -367,6 +581,9 @@ class PhotoPipeline:
                         )
                 except Exception as exc:
                     print(f"[PhotoPipeline] VLM assist skipped for {pid[:8]}: {exc}")
+
+        if require_mounted_folder and not self.db.photo_has_active_file(pid, require_mounted_folder=True):
+            raise ScanCancelledError(f"Photo unmounted during inference: {pid}")
 
         active_tag_names = {t["tag"] for t in applied}
         face_count = self._sync_person_clusters_for_photo(
@@ -404,17 +621,41 @@ class PhotoPipeline:
         }
 
     def run_scan_and_classify(
-        self, target_dir: str | Path, job_id: str | None = None
+        self,
+        target_dir: str | Path,
+        job_id: str | None = None,
+        *,
+        require_mounted_folder: bool = False,
+        scope_to_target_folder: bool = True,
     ) -> dict[str, Any]:
-        """Full Two-Pass NAS folder scan & classification."""
+        """Full Two-Pass NAS folder scan & classification with cooperative cancellation & folder-scoped inference."""
+        resolved_str = str(Path(target_dir).resolve())
         jid = job_id or f"scan_{uuid.uuid4().hex[:10]}"
         if job_id is None:
-            self.db.create_job(jid, "scan", target_path=str(target_dir))
+            self.db.create_job(jid, "scan", target_path=resolved_str)
 
         t0 = time.perf_counter()
+        check_cancel = lambda: self.is_cancelled(jid, resolved_str) or (
+            require_mounted_folder and not self.db.is_path_under_mounted_folders(resolved_str)
+        )
+
         try:
+            if check_cancel():
+                raise ScanCancelledError("Job cancelled before Pass 1")
+
             self.events.publish({"type": "job_progress", "job_id": jid, "stage": "pass1_scan", "processed": 0, "total": 0})
-            scan_sum = self.scanner.scan_pass1(target_dir)
+            scan_sum = self.scanner.scan_pass1(
+                resolved_str,
+                on_progress=lambda cur, tot: self.events.publish(
+                    {"type": "job_progress", "job_id": jid, "stage": "pass1_scan", "processed": cur, "total": tot}
+                ),
+                should_cancel=check_cancel,
+                require_mounted_folder=require_mounted_folder,
+            )
+
+            if check_cancel():
+                raise ScanCancelledError("Job cancelled after Pass 1")
+
             trip_sum = self._refresh_global_trips()
             self.refresh_global_locations()
             self.events.publish(
@@ -426,14 +667,16 @@ class PhotoPipeline:
                 }
             )
 
-            all_photos = self.db.list_all_photos_metadata()
+            scoped_photos = self.db.list_all_photos_metadata(
+                folder_prefix=resolved_str if scope_to_target_folder else None
+            )
             emb_id = self.cfg.active_models["embedding"]
             to_process = [
                 p
-                for p in all_photos
+                for p in scoped_photos
                 if p["status"] != "error"
                 and (
-                    p["status"] == "pending"
+                    p["status"] in ("pending", "unscanned")
                     or not self.db.has_signal(p["photo_id"], "face_crop_embeddings", emb_id)
                 )
             ]
@@ -452,8 +695,12 @@ class PhotoPipeline:
             infer_errors = 0
 
             for p_row in to_process:
+                if check_cancel():
+                    raise ScanCancelledError("Job cancelled during Pass 2 GPU classification")
                 try:
-                    self.infer_single_photo(p_row)
+                    self.infer_single_photo(p_row, require_mounted_folder=require_mounted_folder)
+                except ScanCancelledError:
+                    raise
                 except Exception as exc:
                     infer_errors += 1
                     self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
@@ -469,10 +716,14 @@ class PhotoPipeline:
                             "total": len(to_process),
                         }
                     )
+                time.sleep(0.003)
+
+            if check_cancel():
+                raise ScanCancelledError("Job cancelled before post-fusion")
 
             already_done = [
                 p
-                for p in all_photos
+                for p in scoped_photos
                 if p["status"] == "indexed" and p["photo_id"] not in {x["photo_id"] for x in to_process}
             ]
             if already_done:
@@ -506,6 +757,16 @@ class PhotoPipeline:
             self.db.update_job(jid, status="completed", detail=summary)
             self.events.publish({"type": "job_completed", "job_id": jid, "summary": summary})
             return summary
+        except ScanCancelledError as c_exc:
+            cancel_info = {
+                "job_id": jid,
+                "status": "cancelled",
+                "reason": str(c_exc),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            self.db.update_job(jid, status="cancelled", detail=cancel_info)
+            self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": cancel_info})
+            return cancel_info
         except Exception as exc:
             self.db.update_job(jid, status="failed", detail={"error": str(exc)})
             self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
@@ -561,6 +822,11 @@ class PhotoPipeline:
             processed = 0
             errors = 0
             for p_row in targets:
+                if self.is_cancelled(jid):
+                    cancel_res = {"job_id": jid, "status": "cancelled", "reanalyzed": processed}
+                    self.db.update_job(jid, status="cancelled", detail=cancel_res)
+                    self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": cancel_res})
+                    return cancel_res
                 try:
                     self.infer_single_photo(p_row, force_recompute=True)
                 except Exception as exc:
@@ -578,6 +844,7 @@ class PhotoPipeline:
                             "total": len(targets),
                         }
                     )
+                time.sleep(0.003)
 
             self.refresh_global_locations()
 
@@ -642,6 +909,169 @@ class PhotoPipeline:
             count += 1
         return count
 
+    def retrain_personal_probe(self, embedding_model_id: str | None = None) -> dict[str, Any]:
+        """Tier-2 Online Self-Learning: fit personal prototype & logistic probe from user tag overrides."""
+        emb_id = embedding_model_id or self.cfg.active_models["embedding"]
+        overrides = self.db.list_user_overrides()
+        emb_map = self.vectors.get_all_embeddings(emb_id)
+        return self.calibrator.train_from_overrides(emb_id, overrides, emb_map)
+
+    def run_vlm_selective_assist(
+        self,
+        *,
+        scope: str = "untagged",
+        photo_ids: list[str] | None = None,
+        job_id: str | None = None,
+    ) -> dict[str, Any]:
+        """
+        Tier-3 Fast/Slow Dual-System Selective VLM Inference:
+        Runs the slow multimodal VLM ONLY on untagged photos or user-selected photo_ids.
+        """
+        jid = job_id or f"vlm_{uuid.uuid4().hex[:10]}"
+        if job_id is None:
+            self.db.create_job(jid, "vlm_assist")
+
+        t0 = time.perf_counter()
+        try:
+            verifier = self.registry.get_verifier_provider()
+            if not getattr(verifier, "enabled", False):
+                raise RuntimeError("请先在网页端开启「快慢双系统 VLM」开关")
+
+            all_meta = {p["photo_id"]: p for p in self.db.list_all_photos_metadata() if p["status"] != "error"}
+            if scope == "selected" and photo_ids:
+                targets = [all_meta[pid] for pid in photo_ids if pid in all_meta]
+            else:
+                untagged_items = self.db.query_studio_photos(untagged_only=True)["items"]
+                targets = [all_meta[it["id"]] for it in untagged_items if it["id"] in all_meta]
+
+            self.db.update_job(jid, total_items=len(targets), processed_items=0)
+            self.events.publish(
+                {
+                    "type": "job_progress",
+                    "job_id": jid,
+                    "stage": "vlm_assist",
+                    "processed": 0,
+                    "total": len(targets),
+                }
+            )
+
+            emb_id = self.cfg.active_models["embedding"]
+            emb_prov = self.registry.get_embedding_provider(emb_id)
+            emb_map = self.vectors.get_all_embeddings(emb_id)
+            face_id = self.cfg.active_models["face"]
+            text_id = self.cfg.active_models["text_det"]
+
+            processed = 0
+            rescued = 0
+            errors = 0
+
+            for p_row in targets:
+                if self.is_cancelled(jid):
+                    cancel_res = {"job_id": jid, "status": "cancelled", "processed": processed, "rescued": rescued}
+                    self.db.update_job(jid, status="cancelled", detail=cancel_res)
+                    self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": cancel_res})
+                    return cancel_res
+                pid = p_row["photo_id"]
+                try:
+                    work_p = p_row.get("work_img_path") or p_row.get("thumb_path")
+                    if not work_p or not Path(work_p).is_file():
+                        full_p = self.db.get_photo(pid)
+                        files = [f["file_path"] for f in (full_p or {}).get("files", []) if not f["is_missing"]]
+                        work_p = files[0] if files else ""
+                    if not work_p or not Path(work_p).is_file():
+                        raise FileNotFoundError(f"Image not accessible for {pid[:8]}")
+
+                    with Image.open(work_p) as im:
+                        vlm_res = verifier.classify_photo_9cat(
+                            im.convert("RGB"),
+                            context_hints={
+                                "has_camera_exif": bool(p_row.get("has_camera_exif")),
+                                "trip_id": p_row.get("trip_id"),
+                            },
+                            force_on_demand=True,
+                        )
+
+                    if vlm_res is not None:
+                        self.db.save_signal(pid, "vlm_classify", verifier.model_id, vlm_res)
+                        g_vec = emb_map.get(pid)
+                        if g_vec is not None:
+                            signals = self.db.get_signals_for_photo(
+                                pid,
+                                {
+                                    "face_gate1": face_id,
+                                    "text_det": text_id,
+                                    "region_embeddings": emb_id,
+                                    "face_crop_embeddings": emb_id,
+                                    "vlm_classify": verifier.model_id,
+                                },
+                            )
+                            decision = self.fusion.fuse_photo(
+                                photo_row=p_row,
+                                global_vec=g_vec,
+                                signals=signals,
+                                emb_prov=emb_prov,
+                            )
+                            applied = self.db.apply_fused_tags(
+                                pid, decision.predicted_tags, schema_version=self.cfg.schema_version
+                            )
+                        else:
+                            pred = [
+                                {
+                                    "tag": tg,
+                                    "confidence": float(vlm_res.get("confidence", 0.88)),
+                                    "source": "vlm_assist",
+                                    "evidence": {"vlm_reason": vlm_res.get("reason", "")},
+                                }
+                                for tg in vlm_res.get("tags", [])
+                            ]
+                            applied = self.db.apply_fused_tags(
+                                pid, pred, schema_version=self.cfg.schema_version
+                            )
+                        if applied:
+                            rescued += 1
+                        self.events.publish(
+                            {
+                                "type": "photo_updated",
+                                "photo_id": pid,
+                                "status": "indexed",
+                                "tags": applied,
+                                "tag_names": [t["tag"] for t in applied],
+                                "face_count": len(self.db.get_photo_faces(pid)),
+                            }
+                        )
+                except Exception as exc:
+                    errors += 1
+                    print(f"[VLM Selective Assist] {pid[:8]} error: {exc}")
+
+                processed += 1
+                self.db.update_job(jid, processed_items=processed)
+                self.events.publish(
+                    {
+                        "type": "job_progress",
+                        "job_id": jid,
+                        "stage": "vlm_assist",
+                        "processed": processed,
+                        "total": len(targets),
+                    }
+                )
+
+            self.refresh_global_locations()
+            summary = {
+                "job_id": jid,
+                "scope": scope,
+                "processed": processed,
+                "rescued": rescued,
+                "errors": errors,
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            self.db.update_job(jid, status="completed", detail=summary)
+            self.events.publish({"type": "job_completed", "job_id": jid, "summary": summary})
+            return summary
+        except Exception as exc:
+            self.db.update_job(jid, status="failed", detail={"error": str(exc)})
+            self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
+            raise
+
     def refuse_all(self, embedding_model_id: str | None = None) -> dict[str, Any]:
         """Instant sub-second re-fusion across entire library after taxonomy.yaml edits (0 Vision GPU calls)."""
         t0 = time.perf_counter()
@@ -650,6 +1080,7 @@ class PhotoPipeline:
         self._refresh_global_trips()
 
         emb_id = embedding_model_id or self.cfg.active_models["embedding"]
+        probe_sum = self.retrain_personal_probe(emb_id)
         rows = [p for p in self.db.list_all_photos_metadata() if p["status"] == "indexed"]
         updated = self._refuse_photo_rows(rows, emb_id)
         loc_sum = self.refresh_global_locations()

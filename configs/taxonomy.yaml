@@ -1,7 +1,7 @@
 # 9 大业务类别语义体系、三道防误判门禁与跨类抑制规则配置
 # 修改本文件后无需重新跑图片 GPU 推理，调用 POST /api/v1/admin/refuse 即可秒级重算全库标签
 
-schema_version: "2.1.0"
+schema_version: "2.2.0"
 
 # ==============================================================================
 # 1. NAS 扫描忽略规则
@@ -91,8 +91,8 @@ face_gates:
 
   body_fallback:
     enabled: true
-    min_sigmoid_prob: 0.45
-    min_margin_over_negatives: 2.60
+    min_sigmoid_prob: 0.24
+    min_margin_over_negatives: 2.75
     positive_prompts:
       - "a person seen from behind"
       - "a real human standing or walking in a photograph"
@@ -102,6 +102,8 @@ face_gates:
       - "a monkey, ape, gorilla, or wild animal"
       - "a statue, sculpture, scarecrow, mannequin, or doll"
       - "an empty landscape, flower, cat, dog, or document with no people"
+      - "a close-up of a human hand or fingers holding an electronic component, network cable connector, wire, tool, or small gadget"
+      - "indoor electronics, circuit board, router, hardware parts, wires, or tools on a floor or desk"
 
 # ==============================================================================
 # 3. 跨类优先级与抑制矩阵 (防止手机截图/纸质文档污染生活相册)
@@ -192,8 +194,8 @@ categories:
     enabled: true
 
   风景:
-    min_sigmoid_prob: 0.18
-    min_logit_margin: 1.60
+    min_sigmoid_prob: 0.16
+    min_logit_margin: 1.55
     max_face_area_ratio_suppress: 0.12
     positive_prompts:
       - "a scenic landscape of mountains, lake, river, ocean, or forest"
@@ -201,17 +203,18 @@ categories:
       - "a wide cityscape, architectural landmark, or countryside view"
       - "an outdoor park view, streetscape, bridge, coastline, or city skyline"
       - "a scenic view of grassland, valley, waterfall, snow mountain, or desert"
+      - "a waterfall cascading over rocks in nature with mist and water"
       - "a night cityscape with illuminated buildings and streets"
       - "a field of blooming flowers with hills, trees, or open sky in the distance"
       - "harbor, ferry boat on water, coastal bay, dock, or ships under blue sky"
     negative_prompts:
-      - "an indoor room, bedroom, bathroom, office desk, or food plate"
+      - "an ordinary home bedroom, bathroom, office desk, or close-up food plate"
       - "a paper document, receipt, contract, or mobile phone screenshot"
       - "a studio headshot or tight close-up of a single animal face"
 
   宠物:
-    min_sigmoid_prob: 0.25
-    min_logit_margin: 2.00
+    min_sigmoid_prob: 0.26
+    min_logit_margin: 4.50
     positive_prompts:
       - "a domestic pet cat or tabby cat"
       - "a domestic pet dog or puppy"
@@ -262,29 +265,33 @@ categories:
       - "a close-up of a flower, animal, or human face with no sky"
 
   旅游照片:
-    visual_fallback_min_sigmoid_prob: 0.45
-    visual_fallback_min_logit_margin: 3.00
+    visual_fallback_min_sigmoid_prob: 0.30
+    visual_fallback_min_logit_margin: 2.80
     positive_prompts:
       - "view from an airplane cabin window over wing and clouds"
       - "famous world tourist landmark, ancient monument, or resort beach"
       - "airport boarding pass and passport for travel"
       - "a scenic tourist viewpoint, observation deck, cable car, or mountain summit"
       - "historic temple, ancient town street, palace, castle, or museum attraction"
+      - "grand cathedral interior, church nave, stained glass rose window, historic hall, or ornate dome architecture"
       - "tropical vacation resort, palm beach, hotel pool, or cruise ship deck"
       - "train station platform, high-speed train window view, or luggage suitcase for trip"
       - "tourists sightseeing and taking photos at a scenic landmark"
     negative_prompts:
-      - "everyday home room, office desk, pet, close-up flower, or paper invoice"
+      - "everyday home bedroom, office desk, pet, close-up flower, or paper invoice"
       - "ordinary studio portrait or mobile screenshot"
 
   美食/饮品:
-    min_sigmoid_prob: 0.22
-    min_logit_margin: 1.80
+    min_sigmoid_prob: 0.16
+    min_logit_margin: 1.75
     positive_prompts:
       - "a close-up photo of delicious food, meal, or dish on a plate or bowl"
-      - "a cup of coffee, latte art, tea, cocktail, beverage, or drink on a table"
-      - "cooked meat, sandwich, burger, noodles, rice, soup, seafood, or restaurant cuisine"
-      - "dessert, cake, pastry, bread, ice cream, snack, or fresh fruit on a plate"
+      - "cooked meat, stew, curry, skillet pan dish, sandwich, burger, rice, soup, or restaurant cuisine"
+      - "a plate of pasta, spaghetti, noodles, pizza, or savory gourmet dish"
+      - "dessert, pie, pecan tart, cake, pastry, bread, ice cream, snack, or fresh fruit"
+      - "a cup of coffee, latte art, irish coffee, tea, hot chocolate, or cafe drink"
+      - "a glass of orange juice, fruit smoothie, red berry drink with straw, soda, or iced beverage"
+      - "a glass of whiskey on the rocks with ice cubes, cocktail, punch bowl, wine, beer, or liquor bottle"
       - "dining table spread with dishes, hotpot, barbecue, or homemade meal"
     negative_prompts:
       - "an outdoor mountain landscape, street building, or empty room"

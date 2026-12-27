@@ -83,7 +83,9 @@ class ModelRegistry:
                 pcfg = self.cfg.get_provider_cfg_by_id(mid)
                 ptype = pcfg["type"]
                 if ptype == "ollama_vlm":
-                    self._verifier_providers[mid] = OllamaVLMVerifier(mid, pcfg)
+                    self._verifier_providers[mid] = OllamaVLMVerifier(
+                        mid, pcfg, state_dir=self.models_dir
+                    )
                 else:
                     raise ValueError(f"Unsupported VerifierProvider type: {ptype}")
             return self._verifier_providers[mid]

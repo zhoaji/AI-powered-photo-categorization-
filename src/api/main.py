@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from src.api.schemas import (
     AddFolderRequest,
     AssignPhotoLocationRequest,
     BatchTagPatchRequest,
+    CancelJobRequest,
     HealthResponse,
     MergeLocationsRequest,
     MergePersonsRequest,
@@ -28,12 +32,17 @@ from src.api.schemas import (
     ReindexRequest,
     RenameLocationRequest,
     RenamePersonRequest,
+    ResolveDuplicatesRequest,
     ScanRequest,
     TagDTO,
     TagPatchRequest,
+    VLMAnalyzeRequest,
+    VLMToggleRequest,
 )
 from src.core.config import AppConfig, load_config
 from src.core.db import PhotoDatabase
+from src.core.scanner import EXTRA_IGNORED_DIRS, NON_IMAGE_SKIP_EXTS, normalize_fs_path
+from src.core.thumbnails import ensure_quick_preview, ensure_quick_thumbnail
 from src.core.vector_store import VectorStore
 from src.providers.registry import ModelRegistry
 from src.worker.pipeline import PhotoPipeline
@@ -51,17 +60,77 @@ def _read_meminfo_gib() -> dict[str, float]:
     return info
 
 
+def _make_asset_cache_middleware(inner_app: Any) -> Any:
+    """Pure zero-overhead ASGI header middleware (avoids Starlette BaseHTTPMiddleware stream buffering)."""
+    no_store_headers = [
+        (b"cache-control", b"no-store, no-cache, must-revalidate, max-age=0"),
+        (b"pragma", b"no-cache"),
+    ]
+    immutable_header = (b"cache-control", b"public, max-age=604800, immutable")
+
+    async def _asgi_wrapper(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await inner_app(scope, receive, send)
+            return
+        path: str = scope.get("path", "")
+        is_dev_asset = path == "/" or path.startswith("/css/") or path.startswith("/js/")
+        is_media_asset = path.startswith("/media/")
+        if not is_dev_asset and not is_media_asset:
+            await inner_app(scope, receive, send)
+            return
+
+        async def _send_with_cache(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                raw_headers = [
+                    (k, v)
+                    for k, v in message.get("headers", [])
+                    if k.lower() not in (b"cache-control", b"pragma")
+                ]
+                if is_dev_asset:
+                    raw_headers.extend(no_store_headers)
+                elif is_media_asset and message.get("status", 200) in (200, 304):
+                    raw_headers.append(immutable_header)
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await inner_app(scope, receive, _send_with_cache)
+
+    return _asgi_wrapper
+
+
 def create_app(cfg: AppConfig | None = None) -> FastAPI:
     app_cfg = cfg or load_config()
+    thumbs_dir = app_cfg.resolve_path(app_cfg.runtime["thumbs_dir"])
+    work_cache_dir = app_cfg.resolve_path(app_cfg.runtime["work_cache_dir"])
+    thumbs_dir.mkdir(parents=True, exist_ok=True)
+    work_cache_dir.mkdir(parents=True, exist_ok=True)
+    thumbs_prefix = str(thumbs_dir.resolve()).rstrip("/") + "/"
+
     db = PhotoDatabase(app_cfg.resolve_path(app_cfg.runtime["db_path"]))
     vectors = VectorStore(app_cfg.resolve_path(app_cfg.runtime["lancedb_dir"]))
     registry = ModelRegistry(app_cfg)
     pipeline = PhotoPipeline(app_cfg, db, vectors, registry)
 
+    lazy_media_sem = asyncio.Semaphore(6)
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        # Auto-clean orphaned 'running' jobs, purge unmounted folder remnants, & sync locations on server startup
+        try:
+            with db.transaction() as conn:
+                conn.execute("UPDATE jobs SET status = 'interrupted' WHERE status = 'running'")
+            db.purge_unmounted_files()
+            pipeline._refresh_global_trips()
+            pipeline.refresh_global_locations()
+        except Exception:
+            pass
+        yield
+
     app = FastAPI(
         title="Local NAS Photo Classifier & Studio API",
         version="2.0.0",
         description="Decoupled high-precision 9-category photo classification, person clustering & semantic search studio",
+        lifespan=_lifespan,
     )
     app.add_middleware(
         CORSMiddleware,
@@ -75,12 +144,6 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     app.state.vectors = vectors
     app.state.registry = registry
     app.state.pipeline = pipeline
-
-    # Auto-populate location clusters on startup for any photos already in SQLite
-    try:
-        pipeline.refresh_global_locations()
-    except Exception:
-        pass
 
     # ==================================================================
     # 1. Core Decoupled v1 REST API (100% Contract-Preserved)
@@ -200,33 +263,111 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/photos/{photo_id}/thumbnail")
-    def get_photo_thumbnail(photo_id: str) -> FileResponse:
-        photo = db.get_photo(photo_id)
-        if not photo or not photo.get("thumb_path") or not Path(photo["thumb_path"]).exists():
-            raise HTTPException(status_code=404, detail="Thumbnail not found")
-        return FileResponse(
-            photo["thumb_path"],
-            media_type="image/webp",
-            headers={"Cache-Control": "public, max-age=86400"},
-        )
+    async def get_photo_thumbnail(photo_id: str) -> FileResponse:
+        fast_path = thumbs_dir / photo_id[:2] / f"{photo_id}_thumb.webp"
+        if fast_path.is_file():
+            return FileResponse(
+                fast_path,
+                media_type="image/webp",
+                headers={"Cache-Control": "public, max-age=604800, immutable"},
+            )
+        thumb_path = db.get_photo_thumb_path(photo_id)
+        if thumb_path and Path(thumb_path).is_file():
+            return FileResponse(
+                thumb_path,
+                media_type="image/webp",
+                headers={"Cache-Control": "public, max-age=604800, immutable"},
+            )
+
+        # Lazy on-demand thumbnail generation for unscanned photos so users can view photos immediately!
+        src_file = db.get_photo_primary_file_path(photo_id)
+        if src_file and Path(src_file).is_file():
+            async with lazy_media_sem:
+                if not fast_path.is_file():
+                    try:
+                        w, h, mime = await asyncio.to_thread(
+                            ensure_quick_thumbnail,
+                            src_file,
+                            fast_path,
+                            int(app_cfg.runtime.get("thumb_max_edge", 384)),
+                        )
+                        db.update_lazy_media_cache(
+                            photo_id,
+                            width=w,
+                            height=h,
+                            mime_type=mime,
+                            thumb_path=str(fast_path),
+                        )
+                    except Exception as exc:
+                        raise HTTPException(status_code=404, detail=f"Thumbnail decode failed: {exc}") from exc
+            if fast_path.is_file():
+                return FileResponse(
+                    fast_path,
+                    media_type="image/webp",
+                    headers={"Cache-Control": "public, max-age=604800, immutable"},
+                )
+
+        raise HTTPException(status_code=404, detail="Thumbnail not found")
 
     @app.get("/api/v1/photos/{photo_id}/preview")
-    def get_photo_preview(photo_id: str) -> FileResponse:
-        photo = db.get_photo(photo_id)
-        if not photo:
+    async def get_photo_preview(photo_id: str) -> FileResponse:
+        sub = photo_id[:2]
+        work_fast = work_cache_dir / sub / f"{photo_id}_work.webp"
+        if work_fast.is_file():
+            return FileResponse(
+                work_fast,
+                media_type="image/webp",
+                headers={"Cache-Control": "public, max-age=604800, immutable"},
+            )
+        media_paths = db.get_photo_preview_paths(photo_id)
+        if media_paths is None:
             raise HTTPException(status_code=404, detail="Photo not found")
-        # Prefer high-fidelity 1280px NVMe working WebP (avoids waking NAS spinning disks!)
-        for key in ("work_img_path", "thumb_path"):
-            p_str = photo.get(key)
-            if p_str and Path(p_str).is_file():
+        if media_paths[0] and Path(media_paths[0]).is_file():
+            return FileResponse(
+                media_paths[0],
+                media_type="image/webp",
+                headers={"Cache-Control": "public, max-age=604800, immutable"},
+            )
+
+        # Lazy on-demand 1280px WebP preview generation (supports JPEG, PNG, HEIC, RAW cleanly in browser!)
+        src_file = db.get_photo_primary_file_path(photo_id)
+        if src_file and Path(src_file).is_file():
+            async with lazy_media_sem:
+                if not work_fast.is_file():
+                    try:
+                        w, h, mime = await asyncio.to_thread(
+                            ensure_quick_preview,
+                            src_file,
+                            work_fast,
+                            int(app_cfg.runtime.get("work_max_edge", 1280)),
+                            float(app_cfg.runtime.get("long_image_ratio_thresh", 2.2)),
+                            int(app_cfg.runtime.get("long_image_min_short_edge", 720)),
+                            int(app_cfg.runtime.get("webp_quality", 82)),
+                        )
+                        db.update_lazy_media_cache(
+                            photo_id,
+                            width=w,
+                            height=h,
+                            mime_type=mime,
+                            work_img_path=str(work_fast),
+                        )
+                    except Exception:
+                        pass
+            if work_fast.is_file():
                 return FileResponse(
-                    p_str,
+                    work_fast,
                     media_type="image/webp",
-                    headers={"Cache-Control": "public, max-age=86400"},
+                    headers={"Cache-Control": "public, max-age=604800, immutable"},
                 )
-        for f in photo.get("files", []):
-            if not f["is_missing"] and Path(f["file_path"]).is_file():
-                return FileResponse(f["file_path"])
+
+        if media_paths[1] and Path(media_paths[1]).is_file():
+            return FileResponse(
+                media_paths[1],
+                media_type="image/webp",
+                headers={"Cache-Control": "public, max-age=604800, immutable"},
+            )
+        if src_file and Path(src_file).is_file():
+            return FileResponse(src_file)
         raise HTTPException(status_code=404, detail="Preview image not found")
 
     @app.get("/api/v1/photos/{photo_id}/original")
@@ -258,7 +399,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if not av or not Path(av).is_file():
             raise HTTPException(status_code=404, detail="Face avatar not found")
         media = "image/webp" if av.endswith(".webp") else "image/jpeg"
-        return FileResponse(av, media_type=media, headers={"Cache-Control": "public, max-age=86400"})
+        return FileResponse(av, media_type=media, headers={"Cache-Control": "public, max-age=604800, immutable"})
 
     @app.patch("/api/v1/photos/{photo_id}/tags")
     def patch_photo_tags(photo_id: str, req: TagPatchRequest) -> dict[str, Any]:
@@ -281,6 +422,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                     schema_version=app_cfg.schema_version,
                     note=upd.note,
                 )
+        pipeline.retrain_personal_probe()
         if need_refuse:
             all_meta = [p for p in db.list_all_photos_metadata() if p["photo_id"] == photo_id]
             if all_meta:
@@ -359,15 +501,45 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             for mid, mcfg in app_cfg.models.get("providers", {}).items()
             if mcfg.get("type") == "siglip2"
         ]
+        persons = db.list_persons()
+        for pe in persons:
+            av_path = pe.pop("avatar_path", "")
+            if av_path and av_path.startswith(thumbs_prefix):
+                pe["avatar_url"] = f"/media/thumbs/{av_path[len(thumbs_prefix):]}"
+            elif pe.get("avatar_face_id"):
+                pe["avatar_url"] = f"/api/v1/faces/{pe['avatar_face_id']}/avatar"
+            else:
+                pe["avatar_url"] = ""
+
+        locations = db.list_locations()
+        for loc in locations:
+            cid = loc.get("cover_photo_id") or ""
+            if cid and (thumbs_dir / cid[:2] / f"{cid}_thumb.webp").is_file():
+                loc["cover_url"] = f"/media/thumbs/{cid[:2]}/{cid}_thumb.webp"
+            elif cid:
+                loc["cover_url"] = f"/api/v1/photos/{cid}/thumbnail"
+            else:
+                loc["cover_url"] = ""
+
+        verifier = registry.get_verifier_provider()
+        vlm_status = (
+            verifier.get_runtime_status()
+            if hasattr(verifier, "get_runtime_status")
+            else {"enabled": False, "state": "stopped"}
+        )
+        active_emb = app_cfg.active_models["embedding"]
+
         return {
             "ok": True,
             "categories": cats,
             "available_embedding_models": emb_models,
             "stats": db.get_studio_stats(),
             "folders": db.list_folders_with_counts(),
-            "locations": db.list_locations(),
-            "persons": db.list_persons(),
+            "locations": locations,
+            "persons": persons,
             "facets": db.get_studio_facets(),
+            "vlm": vlm_status,
+            "personal_probe": pipeline.calibrator.get_status(active_emb),
             "health": {
                 "schema_version": app_cfg.schema_version,
                 "unified_memory": _read_meminfo_gib(),
@@ -435,6 +607,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             trip_id=trip_id,
             keyword_q=keyword_q,
             semantic_rank_map=semantic_rank_map,
+            thumbs_dir=thumbs_dir,
+            work_cache_dir=work_cache_dir,
             sort_by=sort_by,
             limit=limit,
         )
@@ -445,41 +619,65 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         home = os.environ.get("HOME", "/home/nvidia")
         raw_target = (path or "").strip() or home
         target = Path(raw_target)
-        if not target.exists() or not target.is_dir():
+        try:
+            exists_dir = target.exists() and target.is_dir()
+        except OSError:
+            exists_dir = False
+        if not exists_dir:
             target = Path(home)
-        resolved = target.resolve()
+        resolved_str = normalize_fs_path(target)
+        resolved = Path(resolved_str)
         parent = str(resolved.parent) if resolved.parent != resolved else None
 
         valid_exts = {
             e.lower()
             for e in app_cfg.taxonomy.get("scanner", {}).get("supported_image_exts", [])
         }
-        ignored_dirs = set(app_cfg.taxonomy.get("scanner", {}).get("ignored_dir_names", []))
-        is_network_fs = "/gvfs" in str(resolved) or "/mnt/nas" in str(resolved)
+        ignored_dirs = set(app_cfg.taxonomy.get("scanner", {}).get("ignored_dir_names", [])) | EXTRA_IGNORED_DIRS
+        is_network_fs = "/gvfs" in resolved_str or "/mnt/nas" in resolved_str
 
         dirs: list[dict[str, Any]] = []
         direct_images = 0
+        truncated = False
+        t0 = time.monotonic()
+
         try:
-            for entry in os.scandir(resolved):
-                name = entry.name
-                if name.startswith(".") or name in ignored_dirs:
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    hint = 0
-                    if not is_network_fs:
-                        try:
-                            for idx, sub in enumerate(os.scandir(entry.path)):
-                                if idx >= 200:
-                                    break
-                                if sub.is_file() and Path(sub.name).suffix.lower() in valid_exts:
-                                    hint += 1
-                        except OSError:
-                            pass
-                    dirs.append({"name": name, "path": entry.path, "image_hint_count": hint})
-                elif entry.is_file() and Path(name).suffix.lower() in valid_exts:
-                    direct_images += 1
+            with os.scandir(resolved_str) as it:
+                for idx, entry in enumerate(it):
+                    if idx >= 2500 or (idx % 60 == 0 and (time.monotonic() - t0) >= 0.55):
+                        truncated = True
+                        break
+                    name = entry.name
+                    if name.startswith(".") or name in ignored_dirs:
+                        continue
+                    dot = name.rfind(".")
+                    if dot > 0:
+                        ext = name[dot:].lower()
+                        if ext in valid_exts:
+                            direct_images += 1
+                            continue
+                        if ext in NON_IMAGE_SKIP_EXTS:
+                            continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            hint = 0
+                            if not is_network_fs and len(dirs) < 60 and (time.monotonic() - t0) < 0.35:
+                                try:
+                                    with os.scandir(entry.path) as sub_it:
+                                        for s_idx, sub in enumerate(sub_it):
+                                            if s_idx >= 120:
+                                                break
+                                            s_dot = sub.name.rfind(".")
+                                            if s_dot > 0 and sub.name[s_dot:].lower() in valid_exts:
+                                                hint += 1
+                                except OSError:
+                                    pass
+                            dirs.append({"name": name, "path": entry.path, "image_hint_count": hint})
+                    except OSError:
+                        # Tolerate individual unreachable/stale FUSE/SMB entries without failing the parent browse!
+                        continue
         except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"Cannot read directory: {exc}") from exc
+            raise HTTPException(status_code=400, detail=f"目录暂时无法读取: {exc}") from exc
 
         dirs.sort(key=lambda d: d["name"].lower())
 
@@ -496,9 +694,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
         return {
             "ok": True,
-            "current": str(resolved),
+            "current": resolved_str,
             "parent": parent,
             "direct_images": direct_images,
+            "truncated": truncated,
             "dirs": dirs,
             "shortcuts": shortcuts,
         }
@@ -512,34 +711,126 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         target = Path(req.path.strip())
         if not target.exists() or not target.is_dir():
             raise HTTPException(status_code=400, detail=f"目录不存在或无访问权限: {req.path}")
-        resolved = target.resolve()
-        folder = db.add_or_get_folder(str(resolved), resolved.name)
+        resolved_str = normalize_fs_path(target)
+        disp_name = os.path.basename(resolved_str.rstrip("/")) or resolved_str
+        pipeline.clear_path_cancellation(resolved_str)
+        folder = db.add_or_get_folder(resolved_str, disp_name)
+
+        if not req.auto_scan:
+            if req.run_async:
+                prog = pipeline.mount_folder_progressive(resolved_str, sync_budget_sec=0.45)
+                folders_now = db.list_folders_with_counts()
+                folder_info = next((f for f in folders_now if f["id"] == folder["id"]), folder)
+                return {
+                    "ok": True,
+                    "folder": folder_info,
+                    "auto_scan": False,
+                    "status": prog["status"],
+                    "background": prog["background"],
+                    "job_id": prog["job_id"],
+                    "target_path": resolved_str,
+                    "discovery": prog["discovery"],
+                }
+
+            discovery = pipeline.fast_mount_folder(resolved_str)
+            folders_now = db.list_folders_with_counts()
+            folder_info = next((f for f in folders_now if f["id"] == folder["id"]), folder)
+            return {
+                "ok": True,
+                "folder": folder_info,
+                "auto_scan": False,
+                "status": "mounted",
+                "background": False,
+                "discovery": discovery,
+            }
+
         job_id = f"scan_{uuid.uuid4().hex[:10]}"
-        db.create_job(job_id, "scan", target_path=str(resolved))
+        db.create_job(job_id, "scan", target_path=resolved_str)
         if req.run_async:
-            bg.add_task(pipeline.run_scan_and_classify, str(resolved), job_id)
-            return {"ok": True, "folder": folder, "job_id": job_id, "status": "running"}
-        summary = pipeline.run_scan_and_classify(str(resolved), job_id)
-        return {"ok": True, "folder": folder, "job_id": job_id, "status": "completed", "summary": summary}
+            bg.add_task(
+                pipeline.run_scan_and_classify,
+                resolved_str,
+                job_id,
+                require_mounted_folder=True,
+                scope_to_target_folder=True,
+            )
+            return {"ok": True, "folder": folder, "auto_scan": True, "job_id": job_id, "status": "running", "target_path": resolved_str}
+        summary = pipeline.run_scan_and_classify(
+            resolved_str,
+            job_id,
+            require_mounted_folder=True,
+            scope_to_target_folder=True,
+        )
+        return {"ok": True, "folder": folder, "auto_scan": True, "job_id": job_id, "status": "completed", "summary": summary}
 
     @app.post("/api/v1/studio/folders/{folder_id}/scan")
-    def studio_rescan_folder(folder_id: int, bg: BackgroundTasks) -> dict[str, Any]:
+    def studio_rescan_folder(
+        folder_id: int,
+        bg: BackgroundTasks,
+        run_async: bool = Query(default=True),
+    ) -> dict[str, Any]:
         folder = db.get_folder(folder_id)
         if not folder:
             raise HTTPException(status_code=404, detail="文件夹不存在")
         target = Path(folder["path"])
         if not target.exists():
             raise HTTPException(status_code=400, detail=f"挂载目录当前不可达: {folder['path']}")
+        pipeline.clear_path_cancellation(folder["path"])
         job_id = f"scan_{uuid.uuid4().hex[:10]}"
         db.create_job(job_id, "scan", target_path=folder["path"])
-        bg.add_task(pipeline.run_scan_and_classify, folder["path"], job_id)
-        return {"ok": True, "job_id": job_id, "status": "running"}
+        if run_async:
+            bg.add_task(
+                pipeline.run_scan_and_classify,
+                folder["path"],
+                job_id,
+                require_mounted_folder=True,
+                scope_to_target_folder=True,
+            )
+            return {"ok": True, "job_id": job_id, "status": "running", "target_path": folder["path"]}
+        summary = pipeline.run_scan_and_classify(
+            folder["path"],
+            job_id,
+            require_mounted_folder=True,
+            scope_to_target_folder=True,
+        )
+        return {"ok": True, "job_id": job_id, "status": "completed", "summary": summary}
+
+    @app.post("/api/v1/studio/jobs/cancel")
+    def studio_cancel_jobs(req: CancelJobRequest | None = None) -> dict[str, Any]:
+        target_jid = req.job_id if req else None
+        cancelled = pipeline.cancel_job(target_jid)
+        return {"ok": True, "cancelled_jobs": cancelled}
 
     @app.delete("/api/v1/studio/folders/{folder_id}")
     def studio_remove_folder(folder_id: int) -> dict[str, Any]:
-        if not db.remove_folder(folder_id):
+        folder = db.get_folder(folder_id)
+        if not folder:
             raise HTTPException(status_code=404, detail="文件夹不存在")
-        return {"ok": True}
+
+        # 1. Immediately stop/cancel any running scan or AI inference touching this directory!
+        cancelled_jobs = pipeline.cancel_jobs_for_path(folder["path"])
+
+        # 2. Unmount directory & completely purge its unshared library records so its photos disappear immediately!
+        removed = db.remove_folder(folder_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="文件夹不存在")
+
+        # 3. Refresh global trips & location counts
+        try:
+            pipeline._refresh_global_trips()
+            pipeline.refresh_global_locations()
+        except Exception:
+            pass
+
+        pipeline.events.publish(
+            {
+                "type": "folder_removed",
+                "folder_id": folder_id,
+                "cancelled_jobs": cancelled_jobs,
+                **removed,
+            }
+        )
+        return {"ok": True, "cancelled_jobs": cancelled_jobs, **removed}
 
     @app.post("/api/v1/studio/photos/tags/batch")
     def studio_batch_patch_tags(req: BatchTagPatchRequest) -> dict[str, Any]:
@@ -553,7 +844,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             )
         if req.tag in ("是否手机截图", "文档"):
             pipeline.refresh_global_locations()
-        return {"ok": True, "updated": len(req.photo_ids), "tag": req.tag, "state": req.state}
+        probe_info = pipeline.retrain_personal_probe()
+        return {
+            "ok": True,
+            "updated": len(req.photo_ids),
+            "tag": req.tag,
+            "state": req.state,
+            "personal_probe": probe_info,
+        }
 
     @app.post("/api/v1/studio/photos/trash")
     def studio_trash_photos(req: PhotoIdsRequest) -> dict[str, Any]:
@@ -568,6 +866,11 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     @app.post("/api/v1/studio/photos/remove")
     def studio_remove_photos(req: PhotoIdsRequest) -> dict[str, Any]:
         res = db.remove_photos_from_library(req.photo_ids, delete_disk=req.delete_disk)
+        if res.get("removed_from_db", 0) > 0:
+            try:
+                pipeline.refresh_global_locations()
+            except Exception:
+                pass
         return {"ok": True, **res}
 
     @app.post("/api/v1/studio/reanalyze")
@@ -625,10 +928,187 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
     @app.post("/api/v1/studio/photos/location")
     def studio_assign_photos_location(req: AssignPhotoLocationRequest) -> dict[str, Any]:
-        res = db.set_photos_location_manual(req.photo_ids, req.location_name)
-        if not (req.location_name or "").strip():
+        res = db.set_photos_location_manual(
+            req.photo_ids, req.location_name, lat=req.lat, lon=req.lon
+        )
+        if not (req.location_name or "").strip() and req.lat is None and req.lon is None:
             pipeline.refresh_global_locations()
         return {"ok": True, **res, "locations": db.list_locations()}
+
+    @app.get("/api/v1/studio/map/points")
+    def studio_map_points() -> dict[str, Any]:
+        data = db.get_map_photo_points(thumbs_dir=thumbs_dir, work_cache_dir=work_cache_dir)
+        return {"ok": True, **data}
+
+    map_tiles_cache_dir = work_cache_dir.parent / "map_tiles"
+    map_tiles_cache_dir.mkdir(parents=True, exist_ok=True)
+    tile_http_client = httpx.AsyncClient(
+        timeout=8.0,
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=28, max_keepalive_connections=14),
+        headers={
+            "User-Agent": "Mozilla/5.0 (X11; Linux aarch64) NASPhotoStudio/2.2",
+            "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        },
+    )
+
+    def _candidate_tile_urls(style: str, z: int, x: int, y: int) -> list[str]:
+        sub4 = 1 + ((x + y) % 4)
+        arcgis_street = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}"
+        arcgis_topo = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}"
+        arcgis_sat = f"https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"
+        osm_url = f"https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+        gaode_s7 = f"https://wprd0{sub4}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scl=1&style=7&x={x}&y={y}&z={z}"
+        gaode_s8 = f"https://webrd0{sub4}.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x={x}&y={y}&z={z}"
+
+        if style == "gaode":
+            if z <= 2:
+                return [arcgis_street, arcgis_topo, osm_url]
+            return [gaode_s7, gaode_s8, arcgis_street]
+        if style == "satellite":
+            return [arcgis_sat, arcgis_street]
+        if style == "osm":
+            return [osm_url, arcgis_topo, arcgis_street]
+        # Default / "immich" global green-blue map
+        return [arcgis_street, arcgis_topo, osm_url]
+
+    @app.get("/api/v1/studio/map/tiles/{style}/{z}/{x}/{y}")
+    async def studio_map_tile(style: str, z: int, x: int, y: int) -> Response:
+        safe_style = style if style in ("gaode", "immich", "satellite", "osm") else "gaode"
+        if z < 0 or z > 19:
+            raise HTTPException(status_code=400, detail="Invalid zoom level")
+        n = 1 << z
+        wrapped_x = ((x % n) + n) % n
+        if y < 0 or y >= n:
+            raise HTTPException(status_code=404, detail="Tile Y out of range")
+
+        # For gaode z<=2 we serve global arcgis_street so cache under immich key to avoid duplicate files
+        cache_bucket = "immich" if (safe_style == "gaode" and z <= 2) else safe_style
+        cache_path = map_tiles_cache_dir / cache_bucket / str(z) / str(wrapped_x) / f"{y}.img"
+        cache_headers = {"Cache-Control": "public, max-age=2592000"}
+
+        if cache_path.is_file() and cache_path.stat().st_size > 250:
+            head = cache_path.read_bytes()[:4]
+            mtype = "image/png" if head.startswith(b"\x89PNG") else "image/jpeg"
+            return FileResponse(cache_path, media_type=mtype, headers=cache_headers)
+
+        for upstream_url in _candidate_tile_urls(safe_style, z, wrapped_x, y):
+            try:
+                resp = await tile_http_client.get(upstream_url)
+                body = resp.content
+                if (
+                    resp.status_code == 200
+                    and len(body) > 250
+                    and (body.startswith(b"\x89PNG") or body.startswith(b"\xff\xd8"))
+                ):
+                    cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_p = cache_path.with_suffix(f".{uuid.uuid4().hex[:6]}.tmp")
+                    tmp_p.write_bytes(body)
+                    os.replace(tmp_p, cache_path)
+                    mtype = "image/png" if body.startswith(b"\x89PNG") else "image/jpeg"
+                    return Response(content=body, media_type=mtype, headers=cache_headers)
+            except Exception:
+                continue
+
+        raise HTTPException(status_code=502, detail="Upstream map tiles temporarily unreachable")
+
+    # ==================================================================
+    # 2.5 Fast/Slow Dual-System VLM Lifecycle & Selective Analysis Routes
+    # ==================================================================
+    @app.get("/api/v1/studio/vlm/status")
+    def studio_vlm_status() -> dict[str, Any]:
+        verifier = registry.get_verifier_provider()
+        st = verifier.get_runtime_status() if hasattr(verifier, "get_runtime_status") else {"enabled": False}
+        stats = db.get_studio_stats()
+        return {
+            "ok": True,
+            "vlm": st,
+            "unified_memory": _read_meminfo_gib(),
+            "untagged_count": stats.get("untagged_count", 0),
+        }
+
+    @app.post("/api/v1/studio/vlm/toggle")
+    def studio_vlm_toggle(req: VLMToggleRequest) -> dict[str, Any]:
+        verifier = registry.get_verifier_provider()
+        if not hasattr(verifier, "set_dual_system_mode"):
+            raise HTTPException(status_code=400, detail="当前 Verifier 不支持双系统动态切换")
+        st = verifier.set_dual_system_mode(
+            enabled=req.enabled,
+            auto_fallback_untagged=req.auto_fallback_untagged,
+        )
+        return {
+            "ok": True,
+            "vlm": st,
+            "unified_memory": _read_meminfo_gib(),
+        }
+
+    @app.post("/api/v1/studio/vlm/analyze")
+    def studio_vlm_analyze(req: VLMAnalyzeRequest, bg: BackgroundTasks) -> dict[str, Any]:
+        verifier = registry.get_verifier_provider()
+        if not getattr(verifier, "enabled", False):
+            raise HTTPException(status_code=400, detail="请先开启「快慢双系统 VLM」开关")
+        if req.scope == "selected" and not req.photo_ids:
+            raise HTTPException(status_code=400, detail="请先选择需要 VLM 精审的照片")
+
+        job_id = f"vlm_{uuid.uuid4().hex[:10]}"
+        db.create_job(job_id, "vlm_assist")
+        if req.run_async:
+            bg.add_task(
+                pipeline.run_vlm_selective_assist,
+                scope=req.scope,
+                photo_ids=req.photo_ids,
+                job_id=job_id,
+            )
+            return {"ok": True, "job_id": job_id, "status": "running"}
+        summary = pipeline.run_vlm_selective_assist(
+            scope=req.scope,
+            photo_ids=req.photo_ids,
+            job_id=job_id,
+        )
+        return {"ok": True, "job_id": job_id, "status": "completed", "summary": summary}
+
+    # ==================================================================
+    # 2.6 Duplicate Photo Detection & 3-Mode Merge / Cleanup Routes
+    # ==================================================================
+    @app.get("/api/v1/studio/duplicates")
+    def studio_list_duplicates(
+        mode: str = Query(default="strict", description="'exact' | 'strict' | 'burst'"),
+    ) -> dict[str, Any]:
+        from src.core.duplicates import detect_duplicate_groups
+
+        safe_mode = mode if mode in ("exact", "strict", "burst") else "strict"
+        emb_id = app_cfg.active_models["embedding"]
+        report = detect_duplicate_groups(
+            db=db,
+            vectors=vectors,
+            embedding_model_id=emb_id,
+            mode=safe_mode,
+            thumbs_dir=thumbs_dir,
+            work_cache_dir=work_cache_dir,
+        )
+        return {"ok": True, **report}
+
+    @app.post("/api/v1/studio/duplicates/resolve")
+    def studio_resolve_duplicates(req: ResolveDuplicatesRequest) -> dict[str, Any]:
+        from src.core.duplicates import resolve_duplicate_groups
+
+        if not req.groups:
+            raise HTTPException(status_code=400, detail="没有需要处理的重复照片组")
+        payload_groups = [{"keep_key": g.keep_key, "drop_keys": g.drop_keys} for g in req.groups]
+        summary = resolve_duplicate_groups(
+            db=db,
+            groups_to_resolve=payload_groups,
+            strategy=req.strategy,
+            schema_version=app_cfg.schema_version,
+        )
+        pipeline.refresh_global_locations()
+        return {"ok": True, **summary}
+
+    @app.post("/api/v1/studio/duplicates/restore-ignored")
+    def studio_restore_ignored_duplicates() -> dict[str, Any]:
+        res = db.restore_ignored_duplicate_files()
+        pipeline.refresh_global_locations()
+        return {"ok": True, **res}
 
     @app.get("/api/v1/studio/events")
     async def studio_sse_events() -> StreamingResponse:
@@ -657,16 +1137,11 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         )
 
     # ==================================================================
-    # 3. Serve Merged Photo Studio Frontend Static Assets (web/)
+    # 3. Direct Zero-DB Static Media & Studio Frontend Assets
     # ==================================================================
-    @app.middleware("http")
-    async def _no_cache_frontend_assets(request, call_next):
-        response = await call_next(request)
-        path = request.url.path
-        if path == "/" or path.startswith("/css/") or path.startswith("/js/"):
-            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
-            response.headers["Pragma"] = "no-cache"
-        return response
+    app.add_middleware(_make_asset_cache_middleware)
+    app.mount("/media/thumbs", StaticFiles(directory=str(thumbs_dir)), name="media_thumbs")
+    app.mount("/media/work", StaticFiles(directory=str(work_cache_dir)), name="media_work")
 
     web_dir = app_cfg.project_root / "web"
     if (web_dir / "css").is_dir():

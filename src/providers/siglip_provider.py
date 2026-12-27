@@ -268,7 +268,24 @@ class SigLIP2Provider(EmbeddingProvider):
             except Exception:
                 pass
 
-        mat = self.embed_texts(prompts)
+        # Reuse already-encoded prompt vectors from any prior prompt_cache_*.npz so editing
+        # a few lines in taxonomy.yaml only encodes the newly added prompt strings!
+        for prev_npz in sorted(self.model_dir.glob("prompt_cache_*.npz")):
+            try:
+                pdata = np.load(prev_npz, allow_pickle=False)
+                sp = pdata["prompts"].tolist()
+                sv = pdata["vectors"].astype(np.float32)
+                if len(sp) == len(sv) and (sv.ndim == 2 and sv.shape[1] == self.embedding_dim):
+                    for p, v in zip(sp, sv):
+                        if str(p) not in self._prompt_cache:
+                            self._prompt_cache[str(p)] = v
+            except Exception:
+                continue
+
+        missing = [p for p in prompts if p not in self._prompt_cache]
+        if missing:
+            self.embed_texts(missing)
+        mat = np.stack([self._prompt_cache[p] for p in prompts], axis=0)
         cache_file.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
             cache_file,

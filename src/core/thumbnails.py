@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import os
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,6 +15,20 @@ from PIL import Image, ImageOps
 pillow_heif.register_heif_opener()
 
 RAW_EXTENSIONS = {".dng", ".cr2", ".cr3", ".nef", ".arw"}
+
+
+def _atomic_save_webp(img: Image.Image, dest: Path, quality: int) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        img.save(tmp, format="WEBP", quality=quality)
+        os.replace(tmp, dest)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 @dataclass
@@ -115,7 +131,7 @@ def prepare_cached_images(
         else:
             work_img = img
 
-    work_img.save(work_file, format="WEBP", quality=webp_quality)
+    _atomic_save_webp(work_img, work_file, quality=webp_quality)
 
     # 2. For extreme long images, slice top window (captures phone status bar / header) + center window
     upper_path_str: str | None = None
@@ -132,15 +148,15 @@ def prepare_cached_images(
             top_crop = work_img.crop((0, 0, win, wh))
             mid_x = max(0, (ww - win) // 2)
             mid_crop = work_img.crop((mid_x, 0, min(ww, mid_x + win), wh))
-        top_crop.save(upper_file, format="WEBP", quality=webp_quality)
-        mid_crop.save(mid_file, format="WEBP", quality=webp_quality)
+        _atomic_save_webp(top_crop, upper_file, quality=webp_quality)
+        _atomic_save_webp(mid_crop, mid_file, quality=webp_quality)
         upper_path_str = str(upper_file)
         mid_path_str = str(mid_file)
 
     # 3. Build 384px lightweight frontend display thumbnail
     thumb_img = work_img.copy()
     thumb_img.thumbnail((thumb_max_edge, thumb_max_edge), Image.Resampling.LANCZOS)
-    thumb_img.save(thumb_file, format="WEBP", quality=78)
+    _atomic_save_webp(thumb_img, thumb_file, quality=78)
 
     return PreparedImages(
         orig_width=orig_w,
@@ -152,6 +168,80 @@ def prepare_cached_images(
         mid_img_path=mid_path_str,
         thumb_path=str(thumb_file),
     )
+
+
+def ensure_quick_thumbnail(
+    file_path: str | Path,
+    thumb_file: Path,
+    thumb_max_edge: int = 384,
+) -> tuple[int, int, str]:
+    """
+    On-demand ultra-fast 384px WebP thumbnail generator for unscanned photos so users can
+    browse newly mounted folders immediately without waiting for Pass-1/Pass-2 scanning.
+    """
+    path = Path(file_path)
+    ext = path.suffix.lower()
+    if ext in (".jpg", ".jpeg"):
+        with Image.open(path) as src:
+            raw_w, raw_h = src.size
+            exif_ori = 1
+            try:
+                exif_ori = int(src.getexif().get(0x0112, 1) or 1)
+            except Exception:
+                exif_ori = 1
+            orig_w, orig_h = (raw_h, raw_w) if exif_ori in (5, 6, 7, 8) else (raw_w, raw_h)
+            try:
+                src.draft("RGB", (thumb_max_edge * 2, thumb_max_edge * 2))
+            except Exception:
+                pass
+            transposed = ImageOps.exif_transpose(src).convert("RGB")
+            transposed.thumbnail((thumb_max_edge, thumb_max_edge), Image.Resampling.BILINEAR)
+            _atomic_save_webp(transposed, thumb_file, quality=78)
+            return orig_w, orig_h, "image/jpeg"
+
+    img, mime_type = load_rgb_image(path)
+    orig_w, orig_h = img.size
+    img.thumbnail((thumb_max_edge, thumb_max_edge), Image.Resampling.BILINEAR)
+    _atomic_save_webp(img, thumb_file, quality=78)
+    return orig_w, orig_h, mime_type
+
+
+def ensure_quick_preview(
+    file_path: str | Path,
+    work_file: Path,
+    work_max_edge: int = 1280,
+    long_image_ratio_thresh: float = 2.2,
+    long_image_min_short_edge: int = 720,
+    webp_quality: int = 82,
+) -> tuple[int, int, str]:
+    """On-demand 1280px WebP preview generator for Lightbox viewing of unscanned photos (including HEIC & RAW)."""
+    img, mime_type = load_rgb_image(file_path)
+    orig_w, orig_h = img.size
+    short_side = min(orig_w, orig_h)
+    long_side = max(orig_w, orig_h)
+    is_long = (long_side / max(1, short_side)) > long_image_ratio_thresh
+
+    if is_long:
+        target_short = min(short_side, long_image_min_short_edge)
+        scale = target_short / max(1, short_side)
+        if long_side * scale > 4096:
+            scale = 4096 / long_side
+        work_img = (
+            img.resize((max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))), Image.Resampling.LANCZOS)
+            if scale < 1.0
+            else img
+        )
+    elif long_side > work_max_edge:
+        scale = work_max_edge / long_side
+        work_img = img.resize(
+            (max(1, int(round(orig_w * scale))), max(1, int(round(orig_h * scale)))),
+            Image.Resampling.LANCZOS,
+        )
+    else:
+        work_img = img
+
+    _atomic_save_webp(work_img, work_file, quality=webp_quality)
+    return orig_w, orig_h, mime_type
 
 
 def expand_and_crop_face(

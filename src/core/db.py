@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -70,6 +71,7 @@ CREATE TABLE IF NOT EXISTS photo_files (
     filename        TEXT,
     live_video_path TEXT,
     is_missing      INTEGER DEFAULT 0,
+    is_ignored      INTEGER DEFAULT 0,
     last_seen_at    TEXT
 );
 
@@ -136,6 +138,7 @@ CREATE INDEX IF NOT EXISTS idx_photo_tags_tag_state ON photo_tags(tag, state);
 CREATE TABLE IF NOT EXISTS persons (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
     name            TEXT NOT NULL,
+    is_user_named   INTEGER DEFAULT 0,
     centroid_json   TEXT NOT NULL,
     sample_count    INTEGER DEFAULT 1,
     cover_face_id   INTEGER,
@@ -241,6 +244,14 @@ class PhotoDatabase:
             pf_cols = {r["name"] for r in conn.execute("PRAGMA table_info(photo_files)").fetchall()}
             if "live_video_path" not in pf_cols:
                 conn.execute("ALTER TABLE photo_files ADD COLUMN live_video_path TEXT")
+            if "is_ignored" not in pf_cols:
+                conn.execute("ALTER TABLE photo_files ADD COLUMN is_ignored INTEGER DEFAULT 0")
+            pe_cols = {r["name"] for r in conn.execute("PRAGMA table_info(persons)").fetchall()}
+            if "is_user_named" not in pe_cols:
+                conn.execute("ALTER TABLE persons ADD COLUMN is_user_named INTEGER DEFAULT 0")
+                conn.execute(
+                    "UPDATE persons SET is_user_named = 1 WHERE TRIM(name) NOT GLOB '人物 [0-9]*' AND TRIM(name) NOT GLOB '人物[0-9]*'"
+                )
 
     # ------------------------------------------------------------------
     # Photo & File Path Deduplication Layer
@@ -251,6 +262,88 @@ class PhotoDatabase:
             "SELECT * FROM photo_files WHERE file_path = ?", (file_path,)
         ).fetchone()
         return dict(row) if row else None
+
+    def get_photo_thumb_path(self, photo_id: str) -> str | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT thumb_path FROM photos WHERE photo_id = ?", (photo_id,)
+        ).fetchone()
+        return str(row["thumb_path"]) if row and row["thumb_path"] else None
+
+    def get_photo_preview_paths(self, photo_id: str) -> tuple[str | None, str | None] | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT work_img_path, thumb_path FROM photos WHERE photo_id = ?", (photo_id,)
+        ).fetchone()
+        if not row:
+            return None
+        work = str(row["work_img_path"]) if row["work_img_path"] else None
+        thumb = str(row["thumb_path"]) if row["thumb_path"] else None
+        return (work, thumb)
+
+    def get_photo_primary_file_path(self, photo_id: str) -> str | None:
+        conn = self._get_conn()
+        row = conn.execute(
+            "SELECT file_path FROM photo_files WHERE photo_id = ? AND is_missing = 0 ORDER BY file_id ASC LIMIT 1",
+            (photo_id,),
+        ).fetchone()
+        return str(row["file_path"]) if row and row["file_path"] else None
+
+    def update_lazy_media_cache(
+        self,
+        photo_id: str,
+        *,
+        width: int = 0,
+        height: int = 0,
+        mime_type: str | None = None,
+        thumb_path: str | None = None,
+        work_img_path: str | None = None,
+    ) -> None:
+        aspect = round(max(width, height) / max(1, min(width, height)), 4) if (width > 0 and height > 0) else None
+        with self.transaction() as conn:
+            conn.execute(
+                """
+                UPDATE photos SET
+                    width = CASE WHEN (width IS NULL OR width = 0) AND ? > 0 THEN ? ELSE width END,
+                    height = CASE WHEN (height IS NULL OR height = 0) AND ? > 0 THEN ? ELSE height END,
+                    aspect_ratio = COALESCE(aspect_ratio, ?),
+                    mime_type = COALESCE(mime_type, ?),
+                    thumb_path = COALESCE(?, thumb_path),
+                    work_img_path = COALESCE(?, work_img_path)
+                WHERE photo_id = ?
+                """,
+                (width, width, height, height, aspect, mime_type, thumb_path, work_img_path, photo_id),
+            )
+
+    @staticmethod
+    def _conn_mounted_prefixes(conn: sqlite3.Connection) -> list[str]:
+        rows = conn.execute("SELECT path FROM folders").fetchall()
+        return [str(r["path"]).rstrip("/") for r in rows if r["path"]]
+
+    @staticmethod
+    def _is_path_under_prefixes(file_path: str, prefixes: list[str]) -> bool:
+        if not prefixes:
+            return False
+        norm = str(file_path).rstrip("/")
+        return any(norm == p or norm.startswith(f"{p}/") for p in prefixes)
+
+    def is_path_under_mounted_folders(self, target_path: str) -> bool:
+        conn = self._get_conn()
+        prefixes = self._conn_mounted_prefixes(conn)
+        return self._is_path_under_prefixes(target_path, prefixes)
+
+    def photo_has_active_file(self, photo_id: str, require_mounted_folder: bool = False) -> bool:
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT file_path FROM photo_files WHERE photo_id = ? AND is_missing = 0",
+            (photo_id,),
+        ).fetchall()
+        if not rows:
+            return False
+        if not require_mounted_folder:
+            return True
+        prefixes = self._conn_mounted_prefixes(conn)
+        return any(self._is_path_under_prefixes(r["file_path"], prefixes) for r in rows)
 
     def get_photo(self, photo_id: str) -> dict[str, Any] | None:
         conn = self._get_conn()
@@ -319,11 +412,16 @@ class PhotoDatabase:
         mid_img_path: str | None = None,
         thumb_path: str | None = None,
         is_long_image: bool = False,
+        require_mounted_folder: bool = False,
     ) -> bool:
         """Upsert content-addressed photo and file mapping. Returns True if photo already indexed."""
         now = utc_now_iso()
         aspect = round(max(width, height) / max(1, min(width, height)), 4) if (width and height) else None
         with self.transaction() as conn:
+            if require_mounted_folder:
+                prefixes = self._conn_mounted_prefixes(conn)
+                if not self._is_path_under_prefixes(file_path, prefixes):
+                    return False
             existing = conn.execute(
                 "SELECT status FROM photos WHERE photo_id = ?", (photo_id,)
             ).fetchone()
@@ -416,6 +514,337 @@ class PhotoDatabase:
             )
         return already_indexed
 
+    def bulk_register_discovered_files(
+        self,
+        entries: list[dict[str, Any]],
+        require_mounted_folder: bool = True,
+    ) -> dict[str, int]:
+        """
+        Zero-Scan Instant Folder Discovery bulk registration:
+        Inserts newly discovered files as `status = 'unscanned'` in a single fast SQLite transaction
+        so all photos in an added folder can be viewed immediately without running Pass-1/Pass-2 scanning.
+        """
+        if not entries:
+            return {"newly_registered": 0, "already_present": 0}
+
+        now = utc_now_iso()
+        newly_registered = 0
+        already_present = 0
+
+        with self.transaction() as conn:
+            prefixes = self._conn_mounted_prefixes(conn) if require_mounted_folder else []
+
+            # Pre-fetch existing file mappings in 500-path chunks
+            all_paths = [e["file_path"] for e in entries]
+            existing_by_path: dict[str, sqlite3.Row] = {}
+            for i in range(0, len(all_paths), 500):
+                sub = all_paths[i : i + 500]
+                ph = ",".join("?" for _ in sub)
+                for row in conn.execute(
+                    f"SELECT file_path, photo_id, is_missing, COALESCE(is_ignored, 0) AS is_ignored FROM photo_files WHERE file_path IN ({ph})",
+                    sub,
+                ).fetchall():
+                    existing_by_path[row["file_path"]] = row
+
+            for e in entries:
+                fpath = e["file_path"]
+                if require_mounted_folder and not self._is_path_under_prefixes(fpath, prefixes):
+                    continue
+                ex = existing_by_path.get(fpath)
+                if ex is not None:
+                    already_present += 1
+                    if int(ex["is_ignored"] or 0) == 1:
+                        continue
+                    if int(ex["is_missing"] or 0) == 1 or e.get("live_video_path"):
+                        conn.execute(
+                            """
+                            UPDATE photo_files
+                            SET is_missing = 0,
+                                file_size = ?,
+                                mtime = ?,
+                                live_video_path = COALESCE(?, live_video_path),
+                                last_seen_at = ?
+                            WHERE file_path = ?
+                            """,
+                            (e["file_size"], e["mtime"], e.get("live_video_path"), now, fpath),
+                        )
+                    continue
+
+                temp_pid = e["temp_photo_id"]
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO photos (
+                        photo_id, width, height, taken_at, is_trashed, status, updated_at
+                    ) VALUES (?, 0, 0, ?, 0, 'unscanned', ?)
+                    """,
+                    (temp_pid, e.get("taken_at") or None, now),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO photo_files (
+                        file_path, photo_id, file_size, mtime, folder_hint, filename, live_video_path, is_missing, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                    ON CONFLICT(file_path) DO UPDATE SET
+                        photo_id = excluded.photo_id,
+                        file_size = excluded.file_size,
+                        mtime = excluded.mtime,
+                        folder_hint = excluded.folder_hint,
+                        filename = excluded.filename,
+                        live_video_path = COALESCE(excluded.live_video_path, photo_files.live_video_path),
+                        is_missing = 0,
+                        last_seen_at = excluded.last_seen_at
+                    """,
+                    (
+                        fpath,
+                        temp_pid,
+                        e["file_size"],
+                        e["mtime"],
+                        e["folder_hint"],
+                        e["filename"],
+                        e.get("live_video_path"),
+                        now,
+                    ),
+                )
+                newly_registered += 1
+
+        return {"newly_registered": newly_registered, "already_present": already_present}
+
+    def promote_unscanned_photo(
+        self,
+        *,
+        old_photo_id: str,
+        new_photo_id: str,
+        file_path: str,
+        file_size: int,
+        mtime: float,
+        folder_hint: str,
+        filename: str,
+        live_video_path: str | None = None,
+        width: int | None = None,
+        height: int | None = None,
+        mime_type: str | None = None,
+        taken_at: str | None = None,
+        gps_lat: float | None = None,
+        gps_lon: float | None = None,
+        has_camera_exif: bool = False,
+        exif_dict: dict[str, Any] | None = None,
+        work_img_path: str | None = None,
+        upper_img_path: str | None = None,
+        mid_img_path: str | None = None,
+        thumb_path: str | None = None,
+        is_long_image: bool = False,
+        require_mounted_folder: bool = False,
+    ) -> bool:
+        """
+        Promote a temporary `_unscanned_` photo record to its true blake3 content hash ID when user starts scanning,
+        preserving any manual user tags, trash state, or manual map location overrides applied before scanning!
+        """
+        if old_photo_id == new_photo_id:
+            return self.upsert_photo_and_file(
+                photo_id=new_photo_id,
+                file_path=file_path,
+                file_size=file_size,
+                mtime=mtime,
+                folder_hint=folder_hint,
+                filename=filename,
+                live_video_path=live_video_path,
+                width=width,
+                height=height,
+                mime_type=mime_type,
+                taken_at=taken_at,
+                gps_lat=gps_lat,
+                gps_lon=gps_lon,
+                has_camera_exif=has_camera_exif,
+                exif_dict=exif_dict,
+                work_img_path=work_img_path,
+                upper_img_path=upper_img_path,
+                mid_img_path=mid_img_path,
+                thumb_path=thumb_path,
+                is_long_image=is_long_image,
+                require_mounted_folder=require_mounted_folder,
+            )
+
+        now = utc_now_iso()
+        aspect = round(max(width, height) / max(1, min(width, height)), 4) if (width and height) else None
+        old_lazy_caches: list[str] = []
+
+        with self.transaction() as conn:
+            if require_mounted_folder:
+                prefixes = self._conn_mounted_prefixes(conn)
+                if not self._is_path_under_prefixes(file_path, prefixes):
+                    return False
+
+            old_row = conn.execute(
+                """
+                SELECT is_trashed, location_id, location_source, COALESCE(location_override, 0) AS location_override,
+                       thumb_path, work_img_path
+                FROM photos WHERE photo_id = ?
+                """,
+                (old_photo_id,),
+            ).fetchone()
+            if old_row:
+                for col in ("thumb_path", "work_img_path"):
+                    cp = old_row[col]
+                    if cp and cp not in (thumb_path, work_img_path):
+                        old_lazy_caches.append(str(cp))
+
+            existing_new = conn.execute(
+                "SELECT status, is_trashed, location_id, COALESCE(location_override, 0) AS location_override FROM photos WHERE photo_id = ?",
+                (new_photo_id,),
+            ).fetchone()
+            already_indexed = bool(existing_new and existing_new["status"] == "indexed")
+
+            old_trashed = int(old_row["is_trashed"] or 0) if old_row else 0
+            old_loc_id = old_row["location_id"] if old_row else None
+            old_loc_src = old_row["location_source"] if old_row else None
+            old_loc_ov = int(old_row["location_override"] or 0) if old_row else 0
+
+            if existing_new is None:
+                conn.execute(
+                    """
+                    INSERT INTO photos (
+                        photo_id, width, height, aspect_ratio, mime_type, taken_at,
+                        gps_lat, gps_lon, has_camera_exif, exif_json,
+                        location_id, location_source, location_override,
+                        work_img_path, upper_img_path, mid_img_path, thumb_path,
+                        is_long_image, is_trashed, status, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+                    """,
+                    (
+                        new_photo_id,
+                        width,
+                        height,
+                        aspect,
+                        mime_type,
+                        taken_at,
+                        gps_lat,
+                        gps_lon,
+                        int(has_camera_exif),
+                        json.dumps(exif_dict or {}, ensure_ascii=False),
+                        old_loc_id,
+                        old_loc_src,
+                        old_loc_ov,
+                        work_img_path,
+                        upper_img_path,
+                        mid_img_path,
+                        thumb_path,
+                        int(is_long_image),
+                        old_trashed,
+                        now,
+                    ),
+                )
+            else:
+                if width and height:
+                    conn.execute(
+                        """
+                        UPDATE photos SET
+                            width = COALESCE(?, width),
+                            height = COALESCE(?, height),
+                            aspect_ratio = COALESCE(?, aspect_ratio),
+                            mime_type = COALESCE(?, mime_type),
+                            taken_at = COALESCE(?, taken_at),
+                            gps_lat = COALESCE(?, gps_lat),
+                            gps_lon = COALESCE(?, gps_lon),
+                            has_camera_exif = CASE WHEN ? = 1 THEN 1 ELSE has_camera_exif END,
+                            work_img_path = COALESCE(?, work_img_path),
+                            upper_img_path = COALESCE(?, upper_img_path),
+                            mid_img_path = COALESCE(?, mid_img_path),
+                            thumb_path = COALESCE(?, thumb_path),
+                            is_long_image = ?,
+                            location_id = CASE WHEN COALESCE(location_override, 0) = 0 AND ? = 1 THEN ? ELSE COALESCE(location_id, ?) END,
+                            location_source = CASE WHEN COALESCE(location_override, 0) = 0 AND ? = 1 THEN ? ELSE COALESCE(location_source, ?) END,
+                            location_override = CASE WHEN ? = 1 THEN 1 ELSE location_override END,
+                            updated_at = ?
+                        WHERE photo_id = ?
+                        """,
+                        (
+                            width,
+                            height,
+                            aspect,
+                            mime_type,
+                            taken_at,
+                            gps_lat,
+                            gps_lon,
+                            int(has_camera_exif),
+                            work_img_path,
+                            upper_img_path,
+                            mid_img_path,
+                            thumb_path,
+                            int(is_long_image),
+                            old_loc_ov,
+                            old_loc_id,
+                            old_loc_id,
+                            old_loc_ov,
+                            old_loc_src,
+                            old_loc_src,
+                            old_loc_ov,
+                            now,
+                            new_photo_id,
+                        ),
+                    )
+
+            # Migrate any manual user tags set on the unscanned photo onto new_photo_id
+            for tr in conn.execute(
+                "SELECT tag, state, confidence, source, schema_version, is_user_override, evidence_json, updated_at FROM photo_tags WHERE photo_id = ?",
+                (old_photo_id,),
+            ).fetchall():
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO photo_tags (
+                        photo_id, tag, state, confidence, source, schema_version, is_user_override, evidence_json, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        new_photo_id,
+                        tr["tag"],
+                        tr["state"],
+                        tr["confidence"],
+                        tr["source"],
+                        tr["schema_version"],
+                        tr["is_user_override"],
+                        tr["evidence_json"],
+                        tr["updated_at"],
+                    ),
+                )
+
+            conn.execute(
+                """
+                INSERT INTO photo_files (
+                    file_path, photo_id, file_size, mtime, folder_hint, filename, live_video_path, is_missing, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)
+                ON CONFLICT(file_path) DO UPDATE SET
+                    photo_id = excluded.photo_id,
+                    file_size = excluded.file_size,
+                    mtime = excluded.mtime,
+                    folder_hint = excluded.folder_hint,
+                    filename = excluded.filename,
+                    live_video_path = COALESCE(excluded.live_video_path, photo_files.live_video_path),
+                    is_missing = 0,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (file_path, new_photo_id, file_size, mtime, folder_hint, filename, live_video_path, now),
+            )
+
+            # Clean up old temporary photo record if no other files still point to it
+            rem = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM photo_files WHERE photo_id = ?", (old_photo_id,)
+            ).fetchone()
+            if not rem or int(rem["cnt"] or 0) == 0:
+                conn.execute("DELETE FROM photo_tags WHERE photo_id = ?", (old_photo_id,))
+                conn.execute("DELETE FROM photo_faces WHERE photo_id = ?", (old_photo_id,))
+                conn.execute("DELETE FROM photo_signals WHERE photo_id = ?", (old_photo_id,))
+                conn.execute("DELETE FROM review_queue WHERE photo_id = ?", (old_photo_id,))
+                conn.execute("DELETE FROM photos WHERE photo_id = ?", (old_photo_id,))
+
+        for cp in old_lazy_caches:
+            if os.path.isfile(cp):
+                try:
+                    os.unlink(cp)
+                except OSError:
+                    pass
+
+        return already_indexed
+
     def reconcile_missing_files(
         self, root_prefix: str, seen_paths: set[str], abort_drop_ratio: float = 0.50
     ) -> dict[str, Any]:
@@ -491,7 +920,8 @@ class PhotoDatabase:
             stat = conn.execute(
                 """
                 SELECT COUNT(DISTINCT p.photo_id) AS photo_count,
-                       COUNT(DISTINCT CASE WHEN p.status = 'indexed' THEN p.photo_id END) AS indexed_count
+                       COUNT(DISTINCT CASE WHEN p.status = 'indexed' THEN p.photo_id END) AS indexed_count,
+                       COUNT(DISTINCT CASE WHEN p.status != 'indexed' AND p.status != 'error' THEN p.photo_id END) AS unscanned_count
                 FROM photos p
                 JOIN photo_files pf ON pf.photo_id = p.photo_id
                 WHERE pf.is_missing = 0
@@ -507,23 +937,96 @@ class PhotoDatabase:
                     "name": r["name"],
                     "photo_count": int(stat["photo_count"] or 0) if stat else 0,
                     "analyzed_count": int(stat["indexed_count"] or 0) if stat else 0,
+                    "unscanned_count": int(stat["unscanned_count"] or 0) if stat else 0,
                 }
             )
         return result
 
-    def remove_folder(self, folder_id: int) -> bool:
+    def _cleanup_orphaned_library_records_tx(self, conn: sqlite3.Connection) -> int:
+        """Delete any `photos` (and dependent tags/faces/signals/persons/locations) with zero active `photo_files`."""
+        orphan_rows = conn.execute(
+            """
+            SELECT p.photo_id
+            FROM photos p
+            WHERE NOT EXISTS (
+                SELECT 1 FROM photo_files pf
+                WHERE pf.photo_id = p.photo_id AND pf.is_missing = 0
+            )
+            """
+        ).fetchall()
+        orphan_pids = [r["photo_id"] for r in orphan_rows]
+        for i in range(0, len(orphan_pids), 500):
+            sub = orphan_pids[i : i + 500]
+            ph = ",".join("?" for _ in sub)
+            conn.execute(f"DELETE FROM photo_faces WHERE photo_id IN ({ph})", sub)
+            conn.execute(f"DELETE FROM photo_tags WHERE photo_id IN ({ph})", sub)
+            conn.execute(f"DELETE FROM photo_signals WHERE photo_id IN ({ph})", sub)
+            conn.execute(f"DELETE FROM review_queue WHERE photo_id IN ({ph})", sub)
+            conn.execute(f"DELETE FROM photo_files WHERE photo_id IN ({ph})", sub)
+            conn.execute(f"DELETE FROM photos WHERE photo_id IN ({ph})", sub)
+
+        conn.execute(
+            "DELETE FROM persons WHERE NOT EXISTS (SELECT 1 FROM photo_faces pf WHERE pf.person_id = persons.id)"
+        )
+        conn.execute(
+            "DELETE FROM locations WHERE NOT EXISTS (SELECT 1 FROM photos p WHERE p.location_id = locations.id)"
+        )
+        return len(orphan_pids)
+
+    def purge_unmounted_files(self) -> dict[str, int]:
+        """
+        Purge all `photo_files` and orphaned `photos` whose paths do not belong to any currently mounted `folders` row.
+        Never touches files on disk — strictly cleans leftover DB index records from removed storage sources.
+        """
+        with self.transaction() as conn:
+            prefixes = self._conn_mounted_prefixes(conn)
+            all_files = conn.execute("SELECT file_id, file_path FROM photo_files").fetchall()
+            unmounted_fids = [
+                int(fr["file_id"])
+                for fr in all_files
+                if not self._is_path_under_prefixes(fr["file_path"], prefixes)
+            ]
+            for i in range(0, len(unmounted_fids), 500):
+                sub = unmounted_fids[i : i + 500]
+                ph = ",".join("?" for _ in sub)
+                conn.execute(f"DELETE FROM photo_files WHERE file_id IN ({ph})", sub)
+
+            purged_photos = self._cleanup_orphaned_library_records_tx(conn)
+            return {
+                "unlinked_files": len(unmounted_fids),
+                "purged_photos": purged_photos,
+            }
+
+    def remove_folder(self, folder_id: int) -> dict[str, Any] | None:
         folder = self.get_folder(folder_id)
         if not folder:
-            return False
+            return None
         prefix = folder["path"].rstrip("/")
         like_prefix = f"{prefix}/%"
         with self.transaction() as conn:
-            conn.execute(
-                "UPDATE photo_files SET is_missing = 1 WHERE file_path = ? OR file_path LIKE ?",
-                (prefix, like_prefix),
-            )
             conn.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
-        return True
+            remaining_prefixes = self._conn_mounted_prefixes(conn)
+            cand_files = conn.execute(
+                "SELECT file_id, file_path FROM photo_files WHERE file_path = ? OR file_path LIKE ?",
+                (prefix, like_prefix),
+            ).fetchall()
+            to_delete_fids = [
+                int(fr["file_id"])
+                for fr in cand_files
+                if not self._is_path_under_prefixes(fr["file_path"], remaining_prefixes)
+            ]
+            for i in range(0, len(to_delete_fids), 500):
+                sub = to_delete_fids[i : i + 500]
+                ph = ",".join("?" for _ in sub)
+                conn.execute(f"DELETE FROM photo_files WHERE file_id IN ({ph})", sub)
+
+            purged_photos = self._cleanup_orphaned_library_records_tx(conn)
+            return {
+                "folder_id": folder_id,
+                "path": folder["path"],
+                "unlinked_files": len(to_delete_fids),
+                "purged_photos": purged_photos,
+            }
 
     # ------------------------------------------------------------------
     # Trips Layer (Pass 1 Spatiotemporal Travel Clustering)
@@ -557,19 +1060,42 @@ class PhotoDatabase:
                     [(tid, pid) for pid, tid in photo_to_trip.items()],
                 )
 
-    def list_all_photos_metadata(self) -> list[dict[str, Any]]:
+    def list_all_photos_metadata(self, folder_prefix: str | None = None) -> list[dict[str, Any]]:
         conn = self._get_conn()
-        rows = conn.execute(
-            """
-            SELECT p.*,
-                   GROUP_CONCAT(pf.folder_hint, ' | ') AS folder_hints,
-                   GROUP_CONCAT(pf.filename, ' | ') AS filenames
-            FROM photos p
-            LEFT JOIN photo_files pf ON p.photo_id = pf.photo_id AND pf.is_missing = 0
-            GROUP BY p.photo_id
-            ORDER BY COALESCE(p.taken_at, '') ASC
-            """
-        ).fetchall()
+        if folder_prefix:
+            pfx = str(Path(folder_prefix).resolve()).rstrip("/")
+            rows = conn.execute(
+                """
+                SELECT p.*,
+                       GROUP_CONCAT(pf.folder_hint, ' | ') AS folder_hints,
+                       GROUP_CONCAT(pf.filename, ' | ') AS filenames
+                FROM photos p
+                JOIN photo_files pf ON p.photo_id = pf.photo_id AND pf.is_missing = 0
+                WHERE COALESCE(p.is_trashed, 0) = 0
+                  AND EXISTS (
+                    SELECT 1 FROM photo_files pf2
+                    WHERE pf2.photo_id = p.photo_id
+                      AND pf2.is_missing = 0
+                      AND (pf2.file_path = ? OR pf2.file_path LIKE ?)
+                )
+                GROUP BY p.photo_id
+                ORDER BY COALESCE(p.taken_at, '') ASC
+                """,
+                (pfx, f"{pfx}/%"),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT p.*,
+                       GROUP_CONCAT(pf.folder_hint, ' | ') AS folder_hints,
+                       GROUP_CONCAT(pf.filename, ' | ') AS filenames
+                FROM photos p
+                JOIN photo_files pf ON p.photo_id = pf.photo_id AND pf.is_missing = 0
+                WHERE COALESCE(p.is_trashed, 0) = 0
+                GROUP BY p.photo_id
+                ORDER BY COALESCE(p.taken_at, '') ASC
+                """
+            ).fetchall()
         return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
@@ -723,6 +1249,13 @@ class PhotoDatabase:
                 (photo_id, tag),
             )
 
+    def list_user_overrides(self) -> list[dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute(
+            "SELECT photo_id, tag, state FROM photo_tags WHERE is_user_override = 1"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
     # ------------------------------------------------------------------
     # Person Identity Clustering Layer (Gate-2-Verified Real Humans)
     # ------------------------------------------------------------------
@@ -828,10 +1361,15 @@ class PhotoDatabase:
             """
             SELECT pe.id,
                    pe.name,
+                   COALESCE(pe.is_user_named, 0) AS is_user_named,
                    COALESCE(
                        (SELECT pf2.id FROM photo_faces pf2 WHERE pf2.id = pe.cover_face_id),
                        (SELECT pf3.id FROM photo_faces pf3 WHERE pf3.person_id = pe.id ORDER BY pf3.score DESC LIMIT 1)
                    ) AS avatar_face_id,
+                   COALESCE(
+                       (SELECT pf2.avatar_path FROM photo_faces pf2 WHERE pf2.id = pe.cover_face_id),
+                       (SELECT pf3.avatar_path FROM photo_faces pf3 WHERE pf3.person_id = pe.id ORDER BY pf3.score DESC LIMIT 1)
+                   ) AS avatar_path,
                    COUNT(DISTINCT pf.photo_id) AS photo_count
             FROM persons pe
             JOIN photo_faces pf ON pf.person_id = pe.id
@@ -840,14 +1378,16 @@ class PhotoDatabase:
               AND EXISTS (SELECT 1 FROM photo_files f WHERE f.photo_id = p.photo_id AND f.is_missing = 0)
             GROUP BY pe.id
             HAVING photo_count > 0
-            ORDER BY photo_count DESC, pe.id ASC
+            ORDER BY COALESCE(pe.is_user_named, 0) DESC, photo_count DESC, pe.id ASC
             """
         ).fetchall()
         return [
             {
                 "id": int(r["id"]),
                 "name": r["name"],
+                "is_user_named": bool(r["is_user_named"]),
                 "avatar_face_id": int(r["avatar_face_id"]) if r["avatar_face_id"] else None,
+                "avatar_path": str(r["avatar_path"]) if r["avatar_path"] else "",
                 "photo_count": int(r["photo_count"]),
             }
             for r in rows
@@ -884,9 +1424,12 @@ class PhotoDatabase:
         return str(row["avatar_path"]) if row and row["avatar_path"] else None
 
     def rename_person(self, person_id: int, new_name: str) -> None:
+        clean = new_name.strip()
+        is_named = 0 if re.fullmatch(r"人物\s*\d+", clean) else 1
         with self.transaction() as conn:
             conn.execute(
-                "UPDATE persons SET name = ? WHERE id = ?", (new_name.strip(), person_id)
+                "UPDATE persons SET name = ?, is_user_named = ? WHERE id = ?",
+                (clean, is_named, person_id),
             )
 
     def merge_persons(self, target_id: int, source_ids: list[int]) -> int:
@@ -896,7 +1439,8 @@ class PhotoDatabase:
         placeholders = ",".join("?" for _ in clean_sources)
         with self.transaction() as conn:
             target = conn.execute(
-                "SELECT id, centroid_json, sample_count FROM persons WHERE id = ?", (target_id,)
+                "SELECT id, name, COALESCE(is_user_named, 0) AS is_user_named, centroid_json, sample_count FROM persons WHERE id = ?",
+                (target_id,),
             ).fetchone()
             if not target:
                 raise ValueError(f"Target person {target_id} not found")
@@ -904,11 +1448,20 @@ class PhotoDatabase:
             t_cnt = max(1, int(target["sample_count"]))
 
             src_rows = conn.execute(
-                f"SELECT id, centroid_json, sample_count FROM persons WHERE id IN ({placeholders})",
+                f"SELECT id, name, COALESCE(is_user_named, 0) AS is_user_named, centroid_json, sample_count FROM persons WHERE id IN ({placeholders})",
                 clean_sources,
             ).fetchall()
             if not src_rows:
                 return 0
+
+            final_name = target["name"]
+            final_named = int(target["is_user_named"])
+            if not final_named:
+                for sr in src_rows:
+                    if int(sr["is_user_named"]):
+                        final_name = sr["name"]
+                        final_named = 1
+                        break
 
             acc = [c * t_cnt for c in t_cent]
             total_cnt = t_cnt
@@ -921,8 +1474,8 @@ class PhotoDatabase:
 
             merged_cent = _l2_norm_list(acc)
             conn.execute(
-                "UPDATE persons SET centroid_json = ?, sample_count = ? WHERE id = ?",
-                (json.dumps([round(v, 6) for v in merged_cent]), total_cnt, target_id),
+                "UPDATE persons SET name = ?, is_user_named = ?, centroid_json = ?, sample_count = ? WHERE id = ?",
+                (final_name, final_named, json.dumps([round(v, 6) for v in merged_cent]), total_cnt, target_id),
             )
             conn.execute(
                 f"UPDATE photo_faces SET person_id = ? WHERE person_id IN ({placeholders})",
@@ -1152,15 +1705,37 @@ class PhotoDatabase:
             return int(cur.rowcount)
 
     def set_photos_location_manual(
-        self, photo_ids: list[str], location_name: str | None
+        self,
+        photo_ids: list[str],
+        location_name: str | None,
+        lat: float | None = None,
+        lon: float | None = None,
     ) -> dict[str, Any]:
         """
-        Manually assign/lock photos to an existing or newly created location name,
-        or pass empty string / None to unlock back to automatic GPS/Trip inference.
+        Manually assign/lock photos to an existing or newly created location name and/or map (lat, lon),
+        or pass empty string / None (without lat/lon) to unlock back to automatic GPS/Trip inference.
         """
         if not photo_ids:
             return {"updated": 0, "location_id": None, "location_name": None}
+        from src.core.location_cluster import match_folder_or_filename_place, resolve_gps_to_place
+
         clean = (location_name or "").strip()
+        resolved_region = "自定义地点"
+        resolved_lat = float(lat) if lat is not None else None
+        resolved_lon = float(lon) if lon is not None else None
+
+        if resolved_lat is not None and resolved_lon is not None:
+            geo = resolve_gps_to_place(resolved_lat, resolved_lon)
+            if not clean:
+                clean = str(geo["name"])
+            resolved_region = str(geo.get("region") or "地图选点")
+        elif clean:
+            matched = match_folder_or_filename_place(clean)
+            if matched:
+                resolved_lat = float(matched["center_lat"])
+                resolved_lon = float(matched["center_lon"])
+                resolved_region = str(matched.get("region") or "地点相册")
+
         placeholders = ",".join("?" for _ in photo_ids)
         now = utc_now_iso()
 
@@ -1177,21 +1752,40 @@ class PhotoDatabase:
                 return {"updated": int(cur.rowcount), "location_id": None, "location_name": None}
 
             row = conn.execute(
-                "SELECT id, name FROM locations WHERE name = ? ORDER BY id ASC LIMIT 1",
+                "SELECT id, name, center_lat, center_lon FROM locations WHERE name = ? ORDER BY id ASC LIMIT 1",
                 (clean,),
             ).fetchone()
             if row is not None:
                 lid = int(row["id"])
+                if resolved_lat is not None and resolved_lon is not None and (
+                    row["center_lat"] is None or lat is not None
+                ):
+                    conn.execute(
+                        "UPDATE locations SET center_lat = ?, center_lon = ?, region = COALESCE(NULLIF(region, '自定义地点'), ?) WHERE id = ?",
+                        (round(resolved_lat, 5), round(resolved_lon, 5), resolved_region, lid),
+                    )
             else:
                 lkey = f"user:{clean}"
                 cur_ins = conn.execute(
                     """
                     INSERT INTO locations (
-                        loc_key, name, region, is_home, is_user_named, cover_photo_id, created_at
-                    ) VALUES (?, ?, '自定义地点', 0, 1, ?, ?)
-                    ON CONFLICT(loc_key) DO UPDATE SET name = excluded.name, is_user_named = 1
+                        loc_key, name, region, center_lat, center_lon, is_home, is_user_named, cover_photo_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, 0, 1, ?, ?)
+                    ON CONFLICT(loc_key) DO UPDATE SET
+                        name = excluded.name,
+                        center_lat = COALESCE(excluded.center_lat, locations.center_lat),
+                        center_lon = COALESCE(excluded.center_lon, locations.center_lon),
+                        is_user_named = 1
                     """,
-                    (lkey, clean, photo_ids[0], now),
+                    (
+                        lkey,
+                        clean,
+                        resolved_region,
+                        round(resolved_lat, 5) if resolved_lat is not None else None,
+                        round(resolved_lon, 5) if resolved_lon is not None else None,
+                        photo_ids[0],
+                        now,
+                    ),
                 )
                 if cur_ins.lastrowid:
                     lid = int(cur_ins.lastrowid)
@@ -1207,52 +1801,476 @@ class PhotoDatabase:
                 """,
                 [lid, now, *photo_ids],
             )
-            return {"updated": int(cur.rowcount), "location_id": lid, "location_name": clean}
+            return {
+                "updated": int(cur.rowcount),
+                "location_id": lid,
+                "location_name": clean,
+                "center_lat": resolved_lat,
+                "center_lon": resolved_lon,
+            }
+
+    def get_map_photo_points(
+        self,
+        thumbs_dir: Path | None = None,
+        work_cache_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Return all coordinates-enabled photo markers for the Immich-style interactive Map view."""
+        conn = self._get_conn()
+        rows = conn.execute(
+            """
+            SELECT p.photo_id, p.taken_at, p.gps_lat, p.gps_lon, p.location_id, p.location_source,
+                   p.location_override, p.thumb_path, p.work_img_path, p.width, p.height,
+                   loc.name AS loc_name, loc.region AS loc_region, loc.is_home AS loc_is_home,
+                   loc.center_lat AS loc_lat, loc.center_lon AS loc_lon
+            FROM photos p
+            LEFT JOIN locations loc ON loc.id = p.location_id
+            WHERE COALESCE(p.is_trashed, 0) = 0
+              AND EXISTS (SELECT 1 FROM photo_files pf WHERE pf.photo_id = p.photo_id AND pf.is_missing = 0)
+            ORDER BY COALESCE(p.taken_at, p.updated_at) DESC
+            """
+        ).fetchall()
+
+        file_rows = conn.execute(
+            "SELECT photo_id, filename, live_video_path FROM photo_files WHERE is_missing = 0"
+        ).fetchall()
+        first_file: dict[str, tuple[str, bool]] = {}
+        for fr in file_rows:
+            pid = fr["photo_id"]
+            if pid not in first_file:
+                lv = fr["live_video_path"]
+                first_file[pid] = (fr["filename"], bool(lv and os.path.isfile(lv)))
+
+        tag_rows = conn.execute(
+            "SELECT photo_id, tag FROM photo_tags WHERE state = 'active' ORDER BY confidence DESC"
+        ).fetchall()
+        tags_map: dict[str, list[str]] = {}
+        for tr in tag_rows:
+            tags_map.setdefault(tr["photo_id"], []).append(tr["tag"])
+
+        thumbs_prefix = (str(thumbs_dir.resolve()) + "/") if thumbs_dir else ""
+        work_prefix = (str(work_cache_dir.resolve()) + "/") if work_cache_dir else ""
+
+        points: list[dict[str, Any]] = []
+        unlocated_count = 0
+        loc_jitter_counter: dict[int, int] = {}
+
+        for r in rows:
+            pid = r["photo_id"]
+            p_lat = r["gps_lat"]
+            p_lon = r["gps_lon"]
+            l_lat = r["loc_lat"]
+            l_lon = r["loc_lon"]
+
+            exact_gps = p_lat is not None and p_lon is not None
+            if exact_gps:
+                lat_val = float(p_lat)
+                lon_val = float(p_lon)
+            elif l_lat is not None and l_lon is not None:
+                lid_key = int(r["location_id"] or 0)
+                idx = loc_jitter_counter.get(lid_key, 0)
+                loc_jitter_counter[lid_key] = idx + 1
+                if idx == 0:
+                    lat_val = float(l_lat)
+                    lon_val = float(l_lon)
+                else:
+                    # Golden-angle micro-spiral (~150m-600m) so multiple non-GPS photos in a city separate cleanly at high zoom
+                    angle = idx * 2.3999632
+                    radius = 0.0014 * math.sqrt(idx)
+                    lat_val = float(l_lat) + radius * math.cos(angle)
+                    lon_val = float(l_lon) + radius * math.sin(angle)
+            else:
+                unlocated_count += 1
+                continue
+
+            fname, is_live = first_file.get(pid, (f"{pid[:10]}.jpg", False))
+            tp = r["thumb_path"] or ""
+            wp = r["work_img_path"] or ""
+            thumb_url = (
+                f"/media/thumbs/{tp[len(thumbs_prefix):]}"
+                if thumbs_prefix and tp.startswith(thumbs_prefix)
+                else f"/api/v1/photos/{pid}/thumbnail"
+            )
+            prev_url = (
+                f"/media/work/{wp[len(work_prefix):]}"
+                if work_prefix and wp.startswith(work_prefix)
+                else f"/api/v1/photos/{pid}/preview"
+            )
+
+            points.append(
+                {
+                    "id": pid,
+                    "lat": round(lat_val, 6),
+                    "lon": round(lon_val, 6),
+                    "exact_gps": exact_gps,
+                    "location_id": int(r["location_id"]) if r["location_id"] is not None else None,
+                    "location_name": r["loc_name"] or "已定位地点",
+                    "location_region": r["loc_region"] or "",
+                    "is_home": bool(r["loc_is_home"]),
+                    "file_name": fname,
+                    "taken_at": r["taken_at"] or "",
+                    "is_live": is_live,
+                    "tag_names": tags_map.get(pid, []),
+                    "thumbnail_url": thumb_url,
+                    "preview_url": prev_url,
+                }
+            )
+
+        return {
+            "points": points,
+            "located_on_map": len(points),
+            "unlocated_count": unlocated_count,
+            "locations": self.list_locations(),
+        }
 
     # ------------------------------------------------------------------
-    # Safe Trash / Restore / Remove Layer (NAS Read-Only Safe!)
+    # Safe Trash / Restore / Remove Layer (NAS Read-Only Safe & 100% Closed-Loop!)
     # ------------------------------------------------------------------
+    @staticmethod
+    def split_file_into_trashed_duplicate_tx(
+        conn: sqlite3.Connection,
+        source_photo_id: str,
+        file_id: int,
+    ) -> str | None:
+        """
+        Split a redundant exact-duplicate `photo_files` row off its shared parent `photos` row into
+        its own dedicated `is_trashed = 1` photo record (`{base_pid}__dup__{file_id}`) so it is visible,
+        restorable, and individually deletable inside the Recycle Bin without affecting the kept primary file!
+        """
+        src = conn.execute("SELECT * FROM photos WHERE photo_id = ?", (source_photo_id,)).fetchone()
+        frow = conn.execute("SELECT file_id, photo_id FROM photo_files WHERE file_id = ?", (file_id,)).fetchone()
+        if not src or not frow:
+            return None
+
+        base_pid = source_photo_id.split("__dup__", 1)[0]
+        dup_pid = f"{base_pid}__dup__{file_id}"
+        now = utc_now_iso()
+
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO photos (
+                photo_id, width, height, aspect_ratio, mime_type, taken_at,
+                gps_lat, gps_lon, has_camera_exif, exif_json, trip_id,
+                location_id, location_source, location_override,
+                work_img_path, upper_img_path, mid_img_path, thumb_path,
+                is_long_image, is_trashed, status, error_msg, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+            """,
+            (
+                dup_pid,
+                src["width"],
+                src["height"],
+                src["aspect_ratio"],
+                src["mime_type"],
+                src["taken_at"],
+                src["gps_lat"],
+                src["gps_lon"],
+                src["has_camera_exif"],
+                src["exif_json"],
+                src["trip_id"],
+                src["location_id"],
+                src["location_source"],
+                src["location_override"],
+                src["work_img_path"],
+                src["upper_img_path"],
+                src["mid_img_path"],
+                src["thumb_path"],
+                src["is_long_image"],
+                src["status"],
+                src["error_msg"],
+                now,
+            ),
+        )
+
+        # Copy active tags so category display in Recycle Bin stays rich and informative
+        for tr in conn.execute(
+            "SELECT tag, state, confidence, source, schema_version, is_user_override, evidence_json FROM photo_tags WHERE photo_id = ? AND state = 'active'",
+            (source_photo_id,),
+        ).fetchall():
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO photo_tags (
+                    photo_id, tag, state, confidence, source, schema_version, is_user_override, evidence_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dup_pid,
+                    tr["tag"],
+                    tr["state"],
+                    tr["confidence"],
+                    tr["source"],
+                    tr["schema_version"],
+                    tr["is_user_override"],
+                    tr["evidence_json"],
+                    now,
+                ),
+            )
+
+        conn.execute(
+            "UPDATE photo_files SET photo_id = ?, is_missing = 0, is_ignored = 0 WHERE file_id = ?",
+            (dup_pid, file_id),
+        )
+        return dup_pid
+
     def set_photos_trashed(self, photo_ids: list[str], trashed: bool) -> int:
         if not photo_ids:
             return 0
-        placeholders = ",".join("?" for _ in photo_ids)
-        val = 1 if trashed else 0
+        now = utc_now_iso()
         with self.transaction() as conn:
-            cur = conn.execute(
-                f"UPDATE photos SET is_trashed = ?, updated_at = ? WHERE photo_id IN ({placeholders})",
-                [val, utc_now_iso(), *photo_ids],
-            )
-            return int(cur.rowcount)
+            if trashed:
+                placeholders = ",".join("?" for _ in photo_ids)
+                cur = conn.execute(
+                    f"UPDATE photos SET is_trashed = 1, updated_at = ? WHERE photo_id IN ({placeholders})",
+                    [now, *photo_ids],
+                )
+                changed = int(cur.rowcount)
+                # If a trashed photo had multiple active exact-duplicate files, split extra files so each file shows 1-to-1 in Recycle Bin
+                for pid in photo_ids:
+                    frows = conn.execute(
+                        "SELECT file_id FROM photo_files WHERE photo_id = ? AND is_missing = 0 AND COALESCE(is_ignored, 0) = 0 ORDER BY file_id ASC",
+                        (pid,),
+                    ).fetchall()
+                    if len(frows) > 1:
+                        for extra_fr in frows[1:]:
+                            if self.split_file_into_trashed_duplicate_tx(conn, pid, int(extra_fr["file_id"])):
+                                changed += 1
+                return changed
+
+            # Restore (`trashed = False`): reunite split `__dup__` exact duplicates back to their active primary photo if present!
+            restored = 0
+            normal_pids: list[str] = []
+            for pid in photo_ids:
+                if "__dup__" in pid:
+                    orig_pid = pid.split("__dup__", 1)[0]
+                    orig_row = conn.execute(
+                        "SELECT photo_id, COALESCE(is_trashed, 0) AS is_trashed FROM photos WHERE photo_id = ?",
+                        (orig_pid,),
+                    ).fetchone()
+                    if orig_row and int(orig_row["is_trashed"]) == 0:
+                        conn.execute(
+                            "UPDATE photo_files SET photo_id = ?, is_missing = 0, is_ignored = 0 WHERE photo_id = ?",
+                            (orig_pid, pid),
+                        )
+                        conn.execute("DELETE FROM photo_tags WHERE photo_id = ?", (pid,))
+                        conn.execute("DELETE FROM photo_faces WHERE photo_id = ?", (pid,))
+                        conn.execute("DELETE FROM photo_signals WHERE photo_id = ?", (pid,))
+                        conn.execute("DELETE FROM review_queue WHERE photo_id = ?", (pid,))
+                        conn.execute("DELETE FROM photos WHERE photo_id = ?", (pid,))
+                        restored += 1
+                    else:
+                        normal_pids.append(pid)
+                else:
+                    normal_pids.append(pid)
+
+            if normal_pids:
+                placeholders = ",".join("?" for _ in normal_pids)
+                cur = conn.execute(
+                    f"UPDATE photos SET is_trashed = 0, updated_at = ? WHERE photo_id IN ({placeholders})",
+                    [now, *normal_pids],
+                )
+                restored += int(cur.rowcount)
+            return restored
+
+    def restore_ignored_duplicate_files(self) -> dict[str, int]:
+        """
+        Closed-loop recovery for Mode 2 ('仅移除图库索引'):
+        Re-activates `is_ignored = 1` files whose disk files still exist, and removes stale entries whose disk files no longer exist.
+        """
+        now = utc_now_iso()
+        restored_files = 0
+        purged_missing = 0
+        with self.transaction() as conn:
+            prefixes = self._conn_mounted_prefixes(conn)
+            ig_rows = conn.execute(
+                "SELECT file_id, photo_id, file_path FROM photo_files WHERE COALESCE(is_ignored, 0) = 1"
+            ).fetchall()
+            for fr in ig_rows:
+                fid = int(fr["file_id"])
+                fpath = str(fr["file_path"] or "")
+                pid = str(fr["photo_id"] or "")
+                if fpath and os.path.isfile(fpath) and (not prefixes or self._is_path_under_prefixes(fpath, prefixes)):
+                    conn.execute(
+                        "UPDATE photo_files SET is_missing = 0, is_ignored = 0, last_seen_at = ? WHERE file_id = ?",
+                        (now, fid),
+                    )
+                    # If the parent photo had no active files and was marked is_trashed=1 by Mode 2 unlink, restore it to active
+                    conn.execute(
+                        "UPDATE photos SET is_trashed = 0, updated_at = ? WHERE photo_id = ? AND COALESCE(is_trashed, 0) = 1",
+                        (now, pid),
+                    )
+                    restored_files += 1
+                else:
+                    conn.execute("DELETE FROM photo_files WHERE file_id = ?", (fid,))
+                    purged_missing += 1
+            self._cleanup_orphaned_library_records_tx(conn)
+        return {"restored_files": restored_files, "purged_missing": purged_missing}
 
     def remove_photos_from_library(self, photo_ids: list[str], delete_disk: bool = False) -> dict[str, int]:
         if not photo_ids:
-            return {"removed_from_db": 0, "deleted_disk_files": 0}
-        disk_deleted = 0
-        if delete_disk:
-            conn = self._get_conn()
-            placeholders = ",".join("?" for _ in photo_ids)
-            f_rows = conn.execute(
-                f"SELECT file_path, live_video_path FROM photo_files WHERE photo_id IN ({placeholders})",
-                photo_ids,
-            ).fetchall()
-            for fr in f_rows:
-                for p_str in (fr["file_path"], fr["live_video_path"]):
-                    if p_str and os.path.isfile(p_str):
-                        try:
-                            os.unlink(p_str)
-                            disk_deleted += 1
-                        except OSError:
-                            pass
+            return {
+                "removed_from_db": 0,
+                "deleted_disk_files": 0,
+                "freed_bytes": 0,
+                "failed_disk_files": 0,
+                "skipped_not_in_trash": 0,
+            }
 
+        conn = self._get_conn()
         placeholders = ",".join("?" for _ in photo_ids)
+
+        if not delete_disk:
+            with self.transaction() as tx:
+                tx.execute(f"DELETE FROM photo_faces WHERE photo_id IN ({placeholders})", photo_ids)
+                tx.execute(
+                    f"UPDATE photo_files SET is_missing = 1, is_ignored = 1 WHERE photo_id IN ({placeholders})",
+                    photo_ids,
+                )
+                tx.execute(
+                    f"UPDATE photos SET is_trashed = 1, updated_at = ? WHERE photo_id IN ({placeholders})",
+                    [utc_now_iso(), *photo_ids],
+                )
+            return {
+                "removed_from_db": len(photo_ids),
+                "deleted_disk_files": 0,
+                "freed_bytes": 0,
+                "failed_disk_files": 0,
+                "skipped_not_in_trash": 0,
+            }
+
+        # Strict Two-Stage Recycle Bin Safety Guard:
+        # Physical disk deletion via Recycle Bin is ONLY permitted for photos ALREADY in `is_trashed = 1`.
+        # Any photo not in the Recycle Bin (or not explicitly passed in photo_ids) is never touched!
+        p_rows = conn.execute(
+            f"""
+            SELECT photo_id, is_trashed, work_img_path, upper_img_path, mid_img_path, thumb_path
+            FROM photos WHERE photo_id IN ({placeholders})
+            """,
+            photo_ids,
+        ).fetchall()
+
+        trashed_rows = [r for r in p_rows if int(r["is_trashed"] or 0) == 1]
+        skipped_not_in_trash = len(p_rows) - len(trashed_rows)
+        if not trashed_rows:
+            return {
+                "removed_from_db": 0,
+                "deleted_disk_files": 0,
+                "freed_bytes": 0,
+                "failed_disk_files": 0,
+                "skipped_not_in_trash": skipped_not_in_trash,
+            }
+
+        trashed_pids = [r["photo_id"] for r in trashed_rows]
+        t_placeholders = ",".join("?" for _ in trashed_pids)
+        f_rows = conn.execute(
+            f"""
+            SELECT file_id, photo_id, file_path, live_video_path
+            FROM photo_files
+            WHERE photo_id IN ({t_placeholders}) AND COALESCE(is_ignored, 0) = 0
+            """,
+            trashed_pids,
+        ).fetchall()
+
+        target_fids = [int(fr["file_id"]) for fr in f_rows]
+        target_fid_ph = ",".join("?" for _ in target_fids) if target_fids else ""
+
+        disk_deleted = 0
+        freed_bytes = 0
+        failed_disk = 0
+        failed_pids: set[str] = set()
+        deleted_file_ids: list[int] = []
+
+        for fr in f_rows:
+            f_path = fr["file_path"]
+            lv_path = fr["live_video_path"]
+            primary_ok = True
+
+            if f_path and os.path.exists(f_path):
+                try:
+                    sz = os.path.getsize(f_path) if os.path.isfile(f_path) else 0
+                    os.unlink(f_path)
+                    disk_deleted += 1
+                    freed_bytes += int(sz)
+                except OSError:
+                    primary_ok = False
+                    failed_disk += 1
+                    failed_pids.add(fr["photo_id"])
+
+            if primary_ok and lv_path and os.path.isfile(lv_path):
+                # Protect shared Live Photo companion video if another kept file (e.g. sibling HEIC/JPG) still uses it!
+                shared_lv = False
+                if target_fids:
+                    sh_row = conn.execute(
+                        f"SELECT 1 FROM photo_files WHERE live_video_path = ? AND is_missing = 0 AND file_id NOT IN ({target_fid_ph}) LIMIT 1",
+                        [lv_path, *target_fids],
+                    ).fetchone()
+                    shared_lv = sh_row is not None
+                if not shared_lv:
+                    try:
+                        lv_sz = os.path.getsize(lv_path)
+                        os.unlink(lv_path)
+                        disk_deleted += 1
+                        freed_bytes += int(lv_sz)
+                    except OSError:
+                        pass
+
+            if primary_ok:
+                deleted_file_ids.append(int(fr["file_id"]))
+
+        fully_purged_rows = [r for r in trashed_rows if r["photo_id"] not in failed_pids]
+        fully_purged_pids = [r["photo_id"] for r in fully_purged_rows]
+
+        # 1. Remove DB rows FIRST so we can check whether any surviving kept photo still shares local NVMe cache files!
         with self.transaction() as tx:
-            tx.execute(f"DELETE FROM photo_faces WHERE photo_id IN ({placeholders})", photo_ids)
-            tx.execute(f"DELETE FROM photo_files WHERE photo_id IN ({placeholders})", photo_ids)
-            tx.execute(
-                f"UPDATE photos SET is_trashed = 1, updated_at = ? WHERE photo_id IN ({placeholders})",
-                [utc_now_iso(), *photo_ids],
-            )
-        return {"removed_from_db": len(photo_ids), "deleted_disk_files": disk_deleted}
+            if deleted_file_ids:
+                fid_ph = ",".join("?" for _ in deleted_file_ids)
+                tx.execute(f"DELETE FROM photo_files WHERE file_id IN ({fid_ph})", deleted_file_ids)
+
+            if fully_purged_pids:
+                fp_ph = ",".join("?" for _ in fully_purged_pids)
+                tx.execute(f"DELETE FROM photo_faces WHERE photo_id IN ({fp_ph})", fully_purged_pids)
+                tx.execute(f"DELETE FROM photo_tags WHERE photo_id IN ({fp_ph})", fully_purged_pids)
+                tx.execute(f"DELETE FROM photo_signals WHERE photo_id IN ({fp_ph})", fully_purged_pids)
+                tx.execute(f"DELETE FROM review_queue WHERE photo_id IN ({fp_ph})", fully_purged_pids)
+                tx.execute(
+                    f"""
+                    DELETE FROM photos
+                    WHERE photo_id IN ({fp_ph})
+                      AND NOT EXISTS (SELECT 1 FROM photo_files pf WHERE pf.photo_id = photos.photo_id)
+                    """,
+                    fully_purged_pids,
+                )
+                tx.execute(
+                    "DELETE FROM persons WHERE NOT EXISTS (SELECT 1 FROM photo_faces pf WHERE pf.person_id = persons.id)"
+                )
+
+        # 2. Clean local NVMe thumbnail / working image caches ONLY when no surviving photo (e.g. primary keeper of an exact duplicate!) shares them!
+        checked_caches: set[str] = set()
+        for r in fully_purged_rows:
+            for c_col in ("thumb_path", "work_img_path", "upper_img_path", "mid_img_path"):
+                c_path = str(r[c_col] or "")
+                if not c_path or c_path in checked_caches or not os.path.isfile(c_path):
+                    continue
+                checked_caches.add(c_path)
+                still_used = conn.execute(
+                    """
+                    SELECT 1 FROM photos
+                    WHERE thumb_path = ? OR work_img_path = ? OR upper_img_path = ? OR mid_img_path = ?
+                    LIMIT 1
+                    """,
+                    (c_path, c_path, c_path, c_path),
+                ).fetchone()
+                if still_used is None:
+                    try:
+                        os.unlink(c_path)
+                    except OSError:
+                        pass
+
+        return {
+            "removed_from_db": len(fully_purged_pids),
+            "deleted_disk_files": disk_deleted,
+            "freed_bytes": freed_bytes,
+            "failed_disk_files": failed_disk,
+            "skipped_not_in_trash": skipped_not_in_trash,
+        }
 
     # ------------------------------------------------------------------
     # Standard Decoupled API Queries (v1 Contract Preserved)
@@ -1388,6 +2406,7 @@ class PhotoDatabase:
         trashed_count = 0
         indexed_count = 0
         pending_count = 0
+        unscanned_count = 0
 
         for r in active_rows:
             if r["is_trashed"]:
@@ -1399,6 +2418,9 @@ class PhotoDatabase:
                 indexed_count += 1
             elif r["status"] == "pending":
                 pending_count += 1
+                unscanned_count += 1
+            elif r["status"] == "unscanned":
+                unscanned_count += 1
 
             fname = str(r["primary_filename"] or "")
             ext = Path(fname).suffix.lower()
@@ -1414,6 +2436,7 @@ class PhotoDatabase:
             SELECT COUNT(*) AS cnt
             FROM photos p
             WHERE COALESCE(p.is_trashed, 0) = 0
+              AND p.status = 'indexed'
               AND EXISTS (SELECT 1 FROM photo_files pf WHERE pf.photo_id = p.photo_id AND pf.is_missing = 0)
               AND NOT EXISTS (SELECT 1 FROM photo_tags pt WHERE pt.photo_id = p.photo_id AND pt.state = 'active')
             """
@@ -1435,6 +2458,23 @@ class PhotoDatabase:
         located_count = int(located_row["cnt"] or 0) if located_row else 0
         unlocated_count = max(0, total_photos - located_count)
 
+        exact_dup_row = conn.execute(
+            """
+            SELECT COUNT(*) AS grp_cnt
+            FROM (
+                SELECT pf.photo_id
+                FROM photo_files pf
+                JOIN photos p ON p.photo_id = pf.photo_id
+                WHERE pf.is_missing = 0
+                  AND COALESCE(pf.is_ignored, 0) = 0
+                  AND COALESCE(p.is_trashed, 0) = 0
+                GROUP BY pf.photo_id
+                HAVING COUNT(*) > 1
+            )
+            """
+        ).fetchone()
+        exact_duplicate_groups = int(exact_dup_row["grp_cnt"] or 0) if exact_dup_row else 0
+
         return {
             "total_photos": total_photos,
             "total_bytes": total_bytes,
@@ -1445,9 +2485,11 @@ class PhotoDatabase:
             "untagged_count": untagged_count,
             "indexed_count": indexed_count,
             "pending_count": pending_count,
+            "unscanned_count": unscanned_count,
             "trip_count": trip_count,
             "located_count": located_count,
             "unlocated_count": unlocated_count,
+            "exact_duplicate_groups": exact_duplicate_groups,
             "categories": self.get_tag_statistics(),
         }
 
@@ -1510,6 +2552,8 @@ class PhotoDatabase:
         trip_id: str | None = None,
         keyword_q: str | None = None,
         semantic_rank_map: dict[str, float] | None = None,
+        thumbs_dir: Path | None = None,
+        work_cache_dir: Path | None = None,
         sort_by: str = "taken_desc",
         limit: int = 20000,
     ) -> dict[str, Any]:
@@ -1538,7 +2582,7 @@ class PhotoDatabase:
 
         if untagged_only:
             clauses.append(
-                "NOT EXISTS (SELECT 1 FROM photo_tags ptu WHERE ptu.photo_id = p.photo_id AND ptu.state = 'active')"
+                "p.status = 'indexed' AND NOT EXISTS (SELECT 1 FROM photo_tags ptu WHERE ptu.photo_id = p.photo_id AND ptu.state = 'active')"
             )
         elif tags:
             placeholders = ",".join("?" for _ in tags)
@@ -1626,6 +2670,7 @@ class PhotoDatabase:
                    p.gps_lat, p.gps_lon, p.has_camera_exif, p.exif_json,
                    p.trip_id, p.location_id, p.location_source, COALESCE(p.location_override, 0) AS location_override,
                    loc.name AS location_name, loc.region AS location_region, COALESCE(loc.is_home, 0) AS location_is_home,
+                   p.thumb_path, p.work_img_path,
                    p.status, p.updated_at,
                    (SELECT COUNT(*) FROM photo_faces pfc WHERE pfc.photo_id = p.photo_id) AS clustered_face_count
             FROM photos p
@@ -1684,6 +2729,9 @@ class PhotoDatabase:
                 persons_by_pid[pr["photo_id"]].append(
                     {"id": int(pr["person_id"]), "name": pr["name"], "avatar_face_id": int(pr["face_id"])}
                 )
+
+        thumbs_prefix = (str(thumbs_dir.resolve()).rstrip("/") + "/") if thumbs_dir else ""
+        work_prefix = (str(work_cache_dir.resolve()).rstrip("/") + "/") if work_cache_dir else ""
 
         kw_tokens = [t.lower() for t in (keyword_q or "").split() if t.strip()]
         items: list[dict[str, Any]] = []
@@ -1746,7 +2794,26 @@ class PhotoDatabase:
             taken_at = r["taken_at"] or ""
             taken_date = taken_at[:10] if len(taken_at) >= 10 else "未知日期"
             tag_names = [t["tag"] for t in p_tags]
-            primary_cat = tag_names[0] if tag_names else ("未命中分类" if r["status"] == "indexed" else "待识别")
+            if tag_names:
+                primary_cat = tag_names[0]
+            elif r["status"] == "indexed":
+                primary_cat = "未命中分类"
+            elif r["status"] == "unscanned":
+                primary_cat = "待扫描"
+            else:
+                primary_cat = "待识别"
+
+            raw_thumb = str(r["thumb_path"] or "")
+            if thumbs_prefix and raw_thumb.startswith(thumbs_prefix) and os.path.isfile(raw_thumb):
+                thumb_url = f"/media/thumbs/{raw_thumb[len(thumbs_prefix):]}"
+            else:
+                thumb_url = f"/api/v1/photos/{pid}/thumbnail"
+
+            raw_work = str(r["work_img_path"] or "")
+            if work_prefix and raw_work.startswith(work_prefix) and os.path.isfile(raw_work):
+                preview_url = f"/media/work/{raw_work[len(work_prefix):]}"
+            else:
+                preview_url = f"/api/v1/photos/{pid}/preview"
 
             total_bytes += fsize
             items.append(
@@ -1783,8 +2850,8 @@ class PhotoDatabase:
                     "face_count": face_count,
                     "similarity": round(float(semantic_rank_map[pid]), 4) if (semantic_rank_map and pid in semantic_rank_map) else None,
                     "updated_at": r["updated_at"] or "",
-                    "thumbnail_url": f"/api/v1/photos/{pid}/thumbnail",
-                    "preview_url": f"/api/v1/photos/{pid}/preview",
+                    "thumbnail_url": thumb_url,
+                    "preview_url": preview_url,
                     "live_url": f"/api/v1/photos/{pid}/live" if is_live else None,
                 }
             )
@@ -1913,3 +2980,8 @@ class PhotoDatabase:
         d = dict(row)
         d["detail"] = json.loads(d["detail_json"]) if d["detail_json"] else None
         return d
+
+    def list_running_jobs(self) -> list[dict[str, Any]]:
+        conn = self._get_conn()
+        rows = conn.execute("SELECT * FROM jobs WHERE status = 'running' ORDER BY created_at DESC").fetchall()
+        return [dict(r) for r in rows]

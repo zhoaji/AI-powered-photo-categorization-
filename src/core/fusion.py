@@ -58,7 +58,12 @@ class FusionEngine:
         best_pos_prompt = pos_prompts[best_idx] if pos_prompts else ""
         if len(pos_logits) >= 2:
             sorted_pos = np.sort(pos_logits)[::-1]
-            eff_pos_logit = float(0.65 * sorted_pos[0] + 0.35 * sorted_pos[1])
+            # Avoid penalizing single-subconcept hits (e.g. a drink prompt inside Food/Drink);
+            # add a small synergy bonus only when top-2 prompts agree closely.
+            if (sorted_pos[0] - sorted_pos[1]) <= 1.6:
+                eff_pos_logit = float(0.82 * sorted_pos[0] + 0.18 * sorted_pos[1] + 0.12)
+            else:
+                eff_pos_logit = float(sorted_pos[0])
             eff_pos_prob = _sigmoid_scalar(eff_pos_logit)
         elif len(pos_logits) == 1:
             eff_pos_logit = float(pos_logits[0])
@@ -92,6 +97,30 @@ class FusionEngine:
             "margin": round(margin, 4),
             "confidence": round(blended_conf, 4),
         }
+
+    @staticmethod
+    def _passes_semantic_gate(
+        score: dict[str, Any],
+        min_prob: float,
+        min_margin: float,
+        high_margin_factor: float = 2.35,
+    ) -> bool:
+        """
+        Dual-track semantic gate:
+        1. Standard track: passes both absolute sigmoid probability and contrastive margin.
+        2. High-margin adaptive track: when positive semantics decisively beat all negative
+           anchors by a wide margin (e.g. +4.5..+13.0 logits) with a non-trivial positive logit,
+           recover true positives whose absolute sigmoid bias was slightly conservative.
+        """
+        prob = float(score["best_pos_prob"])
+        margin = float(score["margin"])
+        pos_logit = float(score["best_pos_logit"])
+        if prob >= min_prob and margin >= min_margin:
+            return True
+        strong_margin_req = max(min_margin * high_margin_factor, min_margin + 2.6)
+        if margin >= strong_margin_req and pos_logit >= -4.9 and prob >= min(0.010, min_prob * 0.08):
+            return True
+        return False
 
     def evaluate_gate2_face_crop(
         self,
@@ -495,10 +524,10 @@ class FusionEngine:
         )
         # Extra guard: if Gate 2 explicitly rejected a crop in this photo as G_primate (monkey/ape), suppress 宠物!
         has_primate_rejection = any(r["winning_group"] == "G_primate" for r in gate2_reports)
-        if (
-            not has_primate_rejection
-            and pet_sc["best_pos_prob"] >= float(pet_cfg.get("min_sigmoid_prob", 0.14))
-            and pet_sc["margin"] >= float(pet_cfg.get("min_logit_margin", 0.55))
+        if not has_primate_rejection and self._passes_semantic_gate(
+            pet_sc,
+            float(pet_cfg.get("min_sigmoid_prob", 0.14)),
+            float(pet_cfg.get("min_logit_margin", 0.55)),
         ):
             active_tags["宠物"] = {
                 "tag": "宠物",
@@ -521,9 +550,10 @@ class FusionEngine:
         req_pl_margin = float(pl_cfg.get("min_logit_margin", 0.50))
         if max_face_area > float(pl_cfg.get("strict_when_face_area_above", 0.015)):
             req_pl_margin += 0.50
-        if (
-            pl_sc["best_pos_prob"] >= float(pl_cfg.get("min_sigmoid_prob", 0.15))
-            and pl_sc["margin"] >= req_pl_margin
+        if self._passes_semantic_gate(
+            pl_sc,
+            float(pl_cfg.get("min_sigmoid_prob", 0.15)),
+            req_pl_margin,
         ):
             active_tags["植物"] = {
                 "tag": "植物",
@@ -575,9 +605,10 @@ class FusionEngine:
             land_sc = self._contrastive_score(
                 emb_prov, global_vec, land_cfg["positive_prompts"], land_cfg["negative_prompts"]
             )
-            if (
-                land_sc["best_pos_prob"] >= float(land_cfg.get("min_sigmoid_prob", 0.12))
-                and land_sc["margin"] >= float(land_cfg.get("min_logit_margin", 0.35))
+            if self._passes_semantic_gate(
+                land_sc,
+                float(land_cfg.get("min_sigmoid_prob", 0.12)),
+                float(land_cfg.get("min_logit_margin", 0.35)),
             ):
                 active_tags["风景"] = {
                     "tag": "风景",
@@ -622,9 +653,10 @@ class FusionEngine:
             tr_sc = self._contrastive_score(
                 emb_prov, global_vec, tr_cfg["positive_prompts"], tr_cfg["negative_prompts"]
             )
-            if (
-                tr_sc["best_pos_prob"] >= float(tr_cfg.get("visual_fallback_min_sigmoid_prob", 0.22))
-                and tr_sc["margin"] >= float(tr_cfg.get("visual_fallback_min_logit_margin", 0.80))
+            if self._passes_semantic_gate(
+                tr_sc,
+                float(tr_cfg.get("visual_fallback_min_sigmoid_prob", 0.22)),
+                float(tr_cfg.get("visual_fallback_min_logit_margin", 0.80)),
             ):
                 active_tags["旅游照片"] = {
                     "tag": "旅游照片",
@@ -659,9 +691,10 @@ class FusionEngine:
                 continue
             neg_list = extra_cfg.get("negative_prompts", [])
             ex_sc = self._contrastive_score(emb_prov, global_vec, pos_list, neg_list)
-            if (
-                ex_sc["best_pos_prob"] >= float(extra_cfg.get("min_sigmoid_prob", 0.22))
-                and ex_sc["margin"] >= float(extra_cfg.get("min_logit_margin", 1.80))
+            if self._passes_semantic_gate(
+                ex_sc,
+                float(extra_cfg.get("min_sigmoid_prob", 0.18)),
+                float(extra_cfg.get("min_logit_margin", 1.75)),
             ):
                 active_tags[extra_cat] = {
                     "tag": extra_cat,
@@ -697,21 +730,58 @@ class FusionEngine:
                     }
 
         # ------------------------------------------------------------------
-        # Step B.5: Optional VLM 9-Category Assist Merge (for untagged / borderline photos)
+        # Step B.5: Optional VLM 9-Category Assist Merge (with Fast-System Multimodal Cross-Check!)
         # ------------------------------------------------------------------
         vlm_cls_payload = signals.get("vlm_classify", {}).get("payload")
         if isinstance(vlm_cls_payload, dict) and vlm_cls_payload.get("tags"):
+            from src.providers.vlm_provider import sanitize_vlm_tags_with_reason
+
             allowed_cats = set(cats_cfg.keys())
-            vlm_tags = [str(t).strip() for t in vlm_cls_payload.get("tags", []) if str(t).strip() in allowed_cats]
+            raw_vlm_tags = [
+                str(t).strip() for t in vlm_cls_payload.get("tags", []) if str(t).strip() in allowed_cats
+            ]
             vlm_reason = str(vlm_cls_payload.get("reason", ""))
+            vlm_has_body = vlm_cls_payload.get("has_person_head_or_body")
+            if not isinstance(vlm_has_body, bool):
+                vlm_has_body = None
+            vlm_tags = sanitize_vlm_tags_with_reason(
+                raw_vlm_tags,
+                reason=vlm_reason,
+                has_person_head_or_body=vlm_has_body,
+            )
+
             for vtag in vlm_tags:
-                # Respect hard metadata & anti-trap guards even for VLM suggestions
+                # 1. Hard metadata & Gate-2 anti-trap guards
                 if vtag == "是否手机截图" and has_camera_exif and not exif_dict.get("is_exif_marked_screenshot"):
                     continue
                 if vtag in ("人物", "合照") and has_non_human_face_rejection and not verified_faces:
                     continue
                 if vtag == "宠物" and any(r["winning_group"] == "G_primate" for r in gate2_reports):
                     continue
+
+                # 2. Fast/Slow Dual-System Multimodal Cross-Check:
+                # Prevent compact 2B VLMs from hallucinating `人物` on hands holding cables/gadgets
+                # or forcing unrelated tags onto motherboards, routers, or cardboard boxes!
+                if vtag in ("人物", "合照"):
+                    if not verified_faces:
+                        bf_cfg = fg_cfg.get("body_fallback", {})
+                        bf_pos = bf_cfg.get("positive_prompts", [])
+                        bf_neg = bf_cfg.get("negative_prompts", [])
+                        if bf_pos:
+                            bf_check = self._contrastive_score(emb_prov, global_vec, bf_pos, bf_neg)
+                            if bf_check["margin"] < 0.0 or bf_check["best_pos_logit"] < -2.8:
+                                continue
+                        if vtag == "合照":
+                            # Without >=2 verified faces, require strong multi-person visual evidence
+                            continue
+                elif vtag in cats_cfg and isinstance(cats_cfg[vtag], dict):
+                    c_pos = cats_cfg[vtag].get("positive_prompts")
+                    c_neg = cats_cfg[vtag].get("negative_prompts", [])
+                    if c_pos:
+                        v_check = self._contrastive_score(emb_prov, global_vec, c_pos, c_neg)
+                        if v_check["margin"] < -0.45 or v_check["best_pos_logit"] < -4.8:
+                            continue
+
                 if vtag not in active_tags:
                     active_tags[vtag] = {
                         "tag": vtag,
