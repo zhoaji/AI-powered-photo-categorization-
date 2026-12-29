@@ -16,6 +16,15 @@ runtime:
   webp_quality: 82
   nas_drop_abort_ratio: 0.50     # 若增量扫描发现文件数骤降 >50%，触发掉线熔断保护
 
+auth:
+  enabled: true                  # 开启多用户登录鉴权、账号申请与每用户物理级数据隔离
+  auth_db_path: "data/auth/auth.db"
+  users_dir: "data/users"
+  cookie_name: "nps_session"
+  session_ttl_days: 14
+  registration_mode: "approval"  # "approval" (默认管理员审批) | "invite_code" (邀请码即开) | "open" (开放注册)
+  allow_user_upload: true        # 允许用户在网页端直接上传照片至个人独立私有图库目录
+
 active_models:
   embedding: "siglip2_so400m_fp16"     # 高精度 400M 384x384 主干 (TensorRT FP16)；轻量备选: "siglip2_base_fp16"
   face: "scrfd_10g_fp16"

@@ -135,9 +135,18 @@ def find_live_photo_video(image_path: Path) -> str | None:
 
 
 class NASScanner:
-    def __init__(self, cfg: AppConfig, db: PhotoDatabase) -> None:
+    def __init__(
+        self,
+        cfg: AppConfig,
+        db: PhotoDatabase,
+        *,
+        work_cache_dir: Path | None = None,
+        thumbs_dir: Path | None = None,
+    ) -> None:
         self.cfg = cfg
         self.db = db
+        self._work_cache_dir = work_cache_dir
+        self._thumbs_dir = thumbs_dir
 
     def iter_valid_image_files(
         self,
@@ -367,8 +376,8 @@ class NASScanner:
 
         files = self.iter_valid_image_files(root, should_cancel=should_cancel)
         rt = self.cfg.runtime
-        work_cache_dir = self.cfg.resolve_path(rt["work_cache_dir"])
-        thumbs_dir = self.cfg.resolve_path(rt["thumbs_dir"])
+        work_cache_dir = self._work_cache_dir or self.cfg.resolve_path(rt["work_cache_dir"])
+        thumbs_dir = self._thumbs_dir or self.cfg.resolve_path(rt["thumbs_dir"])
 
         seen_paths: set[str] = set()
         unchanged = 0

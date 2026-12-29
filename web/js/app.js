@@ -198,6 +198,7 @@
 
   let jobPollTimer = null;
   let vlmPollTimer = null;
+  let activeEventSource = null;
   let activeHoverVideo = null;
   let activeHoverTimer = null;
   let activeHoverTileId = "";
@@ -248,23 +249,102 @@
 
   async function api(url, opts = {}) {
     const options = { ...opts };
-    if (options.body && typeof options.body === "object") {
+    if (options.body && typeof options.body === "object" && !(options.body instanceof FormData)) {
       options.headers = { "Content-Type": "application/json", ...(options.headers || {}) };
       options.body = JSON.stringify(options.body);
     }
     const resp = await fetch(url, options);
     const data = await resp.json().catch(() => ({ ok: false, detail: `HTTP ${resp.status}` }));
+    if (resp.status === 401 && !String(url).startsWith("/api/v1/auth/")) {
+      window.StudioAuth?.handleSessionExpired();
+    }
     if (!resp.ok || data.ok === false) {
       throw new Error(data.detail || data.error || `请求失败 (${resp.status})`);
     }
     return data;
   }
 
+  function disconnectSSE() {
+    if (activeEventSource) {
+      try {
+        activeEventSource.close();
+      } catch (_) {}
+      activeEventSource = null;
+    }
+  }
+
+  function resetWorkspaceStateOnLogout() {
+    disconnectSSE();
+    clearActiveHoverVideo();
+    if (jobPollTimer) {
+      clearInterval(jobPollTimer);
+      jobPollTimer = null;
+    }
+    if (vlmPollTimer) {
+      clearInterval(vlmPollTimer);
+      vlmPollTimer = null;
+    }
+    state.photos = [];
+    state.photoMap.clear();
+    state.selectedIds.clear();
+    state.folders = [];
+    state.locations = [];
+    state.persons = [];
+    state.stats = null;
+    state.facets = null;
+    state.activeJob = null;
+    state.fsCurrentPath = "";
+    state.fsParentPath = "";
+    state.navMode = "all";
+    state.selectedTags = [];
+    state.selectedPersonIds = [];
+    state.activeFolderId = 0;
+    state.activeLocationId = 0;
+    state.mountedRows.clear();
+    state.virtualRows = [];
+    if (el.canvas) el.canvas.innerHTML = "";
+    if (el.lightbox && !el.lightbox.classList.contains("hidden")) {
+      el.lightbox.classList.add("hidden");
+      state.lightboxOpen = false;
+    }
+    sidebarSigs.categories = "";
+    sidebarSigs.locations = "";
+    sidebarSigs.persons = "";
+    sidebarSigs.folders = "";
+  }
+
   // ==================== 初始化 ====================
   async function init() {
     Icons.hydrate();
     bindEvents();
-    // 并行拉取首屏照片与侧边栏元数据，让照片网格第一时间开始加载缩略图
+    if (window.StudioAuth) {
+      await window.StudioAuth.init({
+        api,
+        toast,
+        escapeHtml,
+        formatBytes,
+        onSessionReady: async () => {
+          await Promise.all([loadPhotos(), refreshBootstrap()]);
+          disconnectSSE();
+          setTimeout(connectSSE, 180);
+        },
+        onSessionEnded: () => {
+          resetWorkspaceStateOnLogout();
+        },
+        onLibraryMutated: async (switchToFolderId = 0) => {
+          if (switchToFolderId > 0) {
+            state.navMode = "folder";
+            state.activeFolderId = Number(switchToFolderId);
+            state.selectedTags = [];
+            state.selectedPersonIds = [];
+            state.activeLocationId = 0;
+          }
+          await refreshBootstrap();
+          await loadPhotos();
+        },
+      });
+      return;
+    }
     await Promise.all([loadPhotos(), refreshBootstrap()]);
     setTimeout(connectSSE, 250);
   }
@@ -305,6 +385,7 @@
       state.activeJob = data.latest_job;
       state.vlm = data.vlm || null;
       state.personalProbe = data.personal_probe || null;
+      window.StudioAuth?.syncBootstrap(data);
       populateDynamicSelects();
       renderSidebar();
       renderFacets();
@@ -2857,7 +2938,9 @@
 
   // ==================== SSE 实时事件流 ====================
   function connectSSE() {
+    disconnectSSE();
     const es = new EventSource("/api/v1/studio/events");
+    activeEventSource = es;
     let debounceTimer = null;
 
     const scheduleFullRefresh = (reloadGrid = false) => {

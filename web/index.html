@@ -4,7 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NAS Photo Studio · 智能本地图库</title>
-  <link rel="stylesheet" href="/css/style.css?v=apple_hig_v15" />
+  <link rel="icon" href="/favicon.ico?v=apple_hig_v17" sizes="any" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png?v=apple_hig_v17" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/app-icon-192.png?v=apple_hig_v17" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=apple_hig_v17" />
+  <link rel="manifest" href="/assets/site.webmanifest?v=apple_hig_v17" />
+  <link rel="stylesheet" href="/css/style.css?v=apple_hig_v17" />
 </head>
 <body>
   <!-- Apple macOS 柔和环境光层（仅衬托悬浮玻璃导航与工具栏，零动态模糊开销） -->
@@ -16,7 +21,7 @@
     <!-- 左侧悬浮液态玻璃侧边栏 -->
     <aside class="sidebar glass-panel-3d" id="sidebar" aria-label="图库导航">
       <div class="brand-header">
-        <div class="brand-logo" data-icon="logo" data-icon-size="19" aria-hidden="true"></div>
+        <div class="brand-logo" aria-hidden="true"><img class="brand-logo-img" src="/assets/app-icon-192.png?v=apple_hig_v17" alt="" /></div>
         <div class="brand-titles">
           <h1>Photo Studio</h1>
           <span>智能本地图库</span>
@@ -102,10 +107,16 @@
         <section class="nav-section">
           <div class="nav-section-header">
             <span class="nav-section-title">存储源</span>
-            <button class="add-folder-pill" id="btn-open-add-folder">
-              <span data-icon="plus" data-icon-size="12"></span>
-              <span>导入</span>
-            </button>
+            <div class="storage-header-actions">
+              <button class="add-folder-pill" id="btn-open-upload-modal" title="上传照片至个人独立私有空间">
+                <span data-icon="upload" data-icon-size="12"></span>
+                <span>上传</span>
+              </button>
+              <button class="add-folder-pill" id="btn-open-add-folder" title="挂载授权目录">
+                <span data-icon="plus" data-icon-size="12"></span>
+                <span>导入</span>
+              </button>
+            </div>
           </div>
           <div id="folders-list" class="folders-list">
             <div class="empty-mini">未挂载目录</div>
@@ -114,11 +125,20 @@
       </div>
 
       <div class="sidebar-footer">
-        <button class="theme-btn" id="btn-toggle-theme" title="切换深色 / 浅色玻璃外观">
-          <span id="theme-icon" data-icon="moon" data-icon-size="14"></span>
-          <span>外观</span>
+        <button class="user-profile-pill hidden" id="btn-open-account-modal" type="button" title="个人账户、修改密码与退出登录">
+          <span class="user-avatar-chip" id="sidebar-user-avatar">U</span>
+          <span class="user-pill-meta">
+            <strong id="sidebar-user-name">未登录</strong>
+            <small id="sidebar-user-role">个人空间</small>
+          </span>
         </button>
-        <span class="storage-summary" id="storage-summary">0 MB</span>
+        <div class="sidebar-footer-right">
+          <button class="theme-btn" id="btn-toggle-theme" title="切换深色 / 浅色玻璃外观">
+            <span id="theme-icon" data-icon="moon" data-icon-size="14"></span>
+            <span>外观</span>
+          </button>
+          <span class="storage-summary" id="storage-summary">0 MB</span>
+        </div>
       </div>
     </aside>
 
@@ -195,6 +215,7 @@
               </button>
               <button class="capsule-icon-btn capsule-settings-btn" id="btn-reanalyze-menu" type="button" title="系统设置与整理向导" aria-label="系统设置与整理向导">
                 <span data-icon="settings" data-icon-size="15" aria-hidden="true"></span>
+                <span class="pending-notify-dot hidden" id="admin-pending-dot" aria-hidden="true"></span>
               </button>
             </div>
           </div>
@@ -689,9 +710,100 @@
             <span data-icon="compass" data-icon-size="15"></span>
             <span>整理向导</span>
           </button>
+          <button type="button" class="settings-nav-item hidden" data-settings-tab="stab-users" id="btn-settings-tab-users">
+            <span data-icon="users" data-icon-size="15"></span>
+            <span>用户管理</span>
+            <span class="settings-nav-badge hidden" id="settings-users-badge">0</span>
+          </button>
         </div>
 
         <div class="settings-content-area">
+          <!-- Tab: 管理员专属「用户管理」 (审批账号申请、审批密码重置、用户隔离空间与目录权限) -->
+          <div class="settings-tab-pane" id="stab-users">
+            <div class="admin-users-header-bar">
+              <div>
+                <div class="gac-title">多用户账号与数据空间管理</div>
+                <div class="gac-desc">每位用户拥有物理隔离的独立图库、语义向量库、人物相册与在线偏好探针，共享底层 GPU 加速引擎。</div>
+              </div>
+              <div style="display:flex;gap:8px;flex-shrink:0;">
+                <button type="button" class="secondary-btn compact-tactile" id="btn-admin-refresh-users">
+                  <span data-icon="refresh" data-icon-size="13"></span>
+                  <span>刷新</span>
+                </button>
+                <button type="button" class="tactile-btn btn-blue compact-tactile" id="btn-admin-open-create-user">
+                  <span data-icon="userPlus" data-icon-size="13"></span>
+                  <span>新增用户</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 待处理审批面板 (账号申请 + 忘记密码重置申请) -->
+            <div class="admin-pending-section hidden" id="admin-pending-section">
+              <div class="step-label">待处理申请与密码重置工单</div>
+              <div id="admin-pending-list" class="admin-cards-stack"></div>
+            </div>
+
+            <!-- 用户列表 -->
+            <div class="step-label" style="margin-top: 12px;">全部用户与目录权限</div>
+            <div id="admin-users-list" class="admin-cards-stack"></div>
+
+            <!-- 准入策略与邀请码管理 -->
+            <div class="guided-action-card admin-policy-card" style="margin-top: 14px; flex-direction: column; align-items: stretch; gap: 12px;">
+              <div class="admin-policy-row">
+                <div class="gac-info">
+                  <div class="gac-title">新用户「申请账号」准入模式</div>
+                  <div class="gac-desc">控制登录页「申请账号」提交后的生效策略</div>
+                </div>
+                <select id="admin-reg-mode-select" class="compact-select">
+                  <option value="approval">需管理员审批开通 (推荐)</option>
+                  <option value="invite_code">仅限邀请码免审开通</option>
+                  <option value="open">开放注册直接开通</option>
+                </select>
+              </div>
+
+              <label class="vlm-checkbox-row" style="margin: 0;">
+                <input type="checkbox" id="admin-chk-allow-upload" checked />
+                <span>允许普通用户通过网页直接上传照片至个人独立私有空间</span>
+              </label>
+
+              <div class="admin-invite-box">
+                <div class="admin-invite-bar">
+                  <span class="insp-label">邀请码（持有效邀请码申请可免审即刻激活）：</span>
+                  <div style="display:flex;gap:6px;align-items:center;">
+                    <input type="number" id="admin-invite-uses" class="compact-num-input" value="1" min="1" max="100" title="可用次数" />
+                    <input type="text" id="admin-invite-note" class="compact-text-input" placeholder="备注 (如：家人)" />
+                    <button type="button" class="secondary-btn compact-tactile" id="btn-admin-create-invite">生成邀请码</button>
+                  </div>
+                </div>
+                <div id="admin-invites-list" class="facet-pills" style="margin-top: 8px;"></div>
+              </div>
+
+              <details class="glass-disclosure">
+                <summary>
+                  <span>可选 · SMTP 邮箱验证码找回密码配置</span>
+                  <span data-icon="chevronDown" data-icon-size="14"></span>
+                </summary>
+                <div class="disclosure-body auth-smtp-grid">
+                  <label class="vlm-checkbox-row" style="grid-column: 1 / -1; margin: 0;">
+                    <input type="checkbox" id="smtp-enabled" />
+                    <span>启用 SMTP 邮件验证码重置（未启用时仍可通过「恢复密钥」与「管理员签发重置码」离线找回）</span>
+                  </label>
+                  <input type="text" id="smtp-host" placeholder="SMTP 服务器 (如 smtp.qq.com)" />
+                  <input type="number" id="smtp-port" placeholder="端口 (465 或 587)" value="465" />
+                  <input type="text" id="smtp-user" placeholder="发件账号" />
+                  <input type="password" id="smtp-pass" placeholder="SMTP 授权码 / 密码" autocomplete="new-password" />
+                  <input type="text" id="smtp-from" placeholder="发件人邮箱地址" />
+                  <label class="vlm-checkbox-row" style="margin: 0;">
+                    <input type="checkbox" id="smtp-ssl" checked />
+                    <span>使用 SSL (465)</span>
+                  </label>
+                  <div style="grid-column: 1 / -1; display:flex; justify-content:flex-end;">
+                    <button type="button" class="tactile-btn btn-blue compact-tactile" id="btn-admin-save-smtp">保存邮件配置</button>
+                  </div>
+                </div>
+              </details>
+            </div>
+          </div>
           <!-- Tab: 快慢双系统 (SigLIP2 快系统 + LFM3-Omni-2B 按需慢系统 + 在线自学习) -->
           <div class="settings-tab-pane" id="stab-vlm">
             <div class="guided-action-card vlm-power-card">
@@ -897,11 +1009,437 @@
     </div>
   </div>
 
+  <!-- 全屏 Apple Liquid Glass 认证门户 (初始化管理员 / 登录 / 申请账号 / 三重忘记密码) -->
+  <div class="auth-portal hidden" id="auth-portal" role="dialog" aria-modal="true" aria-label="用户认证门户">
+    <div class="auth-card glass-panel-3d">
+      <div class="auth-card-topbar">
+        <div class="brand-header" style="padding:0;margin:0;border:none;">
+          <div class="brand-logo" aria-hidden="true"><img class="brand-logo-img" src="/assets/app-icon-192.png?v=apple_hig_v17" alt="" /></div>
+          <div class="brand-titles">
+            <h1>Photo Studio</h1>
+            <span>多用户独立本地智能图库</span>
+          </div>
+        </div>
+        <button type="button" class="icon-btn" id="btn-auth-toggle-theme" title="切换深色 / 浅色外观">
+          <span id="auth-theme-icon" data-icon="moon" data-icon-size="15"></span>
+        </button>
+      </div>
+
+      <!-- 首次运行：初始化超级管理员向导 -->
+      <form class="auth-form hidden" id="auth-pane-setup" autocomplete="off">
+        <div class="auth-banner tone-blue">
+          <span data-icon="shieldCheck" data-icon-size="18"></span>
+          <div>
+            <strong>欢迎使用 · 请初始化系统管理员账号</strong>
+            <p>首个账号自动拥有管理员权限，若本机已有历史扫描图库将自动无损继承至您的独立空间。</p>
+          </div>
+        </div>
+        <div class="auth-field">
+          <label for="setup-username">管理员用户名</label>
+          <input type="text" id="setup-username" placeholder="3~32 位小写字母、数字或下划线 (如 admin)" required />
+        </div>
+        <div class="auth-row-2">
+          <div class="auth-field">
+            <label for="setup-display-name">显示昵称</label>
+            <input type="text" id="setup-display-name" placeholder="如：管理员" />
+          </div>
+          <div class="auth-field">
+            <label for="setup-email">绑定邮箱 (选填)</label>
+            <input type="email" id="setup-email" placeholder="选填，用于邮件找回" />
+          </div>
+        </div>
+        <div class="auth-row-2">
+          <div class="auth-field">
+            <label for="setup-password">设置登录密码</label>
+            <input type="password" id="setup-password" placeholder="至少 6 位字符" required autocomplete="new-password" />
+          </div>
+          <div class="auth-field">
+            <label for="setup-password2">确认登录密码</label>
+            <input type="password" id="setup-password2" placeholder="再次输入密码" required autocomplete="new-password" />
+          </div>
+        </div>
+        <div class="auth-error-msg hidden" id="setup-error-msg"></div>
+        <button type="submit" class="tactile-btn btn-blue full-width auth-submit-btn" id="btn-submit-setup">
+          创建管理员并进入图库
+        </button>
+      </form>
+
+      <!-- 日常模式顶部分段切换: 登录 / 申请账号 -->
+      <div class="segmented-tabs auth-main-tabs" id="auth-main-tabs">
+        <button type="button" class="seg-tab active" data-auth-tab="login">账号登录</button>
+        <button type="button" class="seg-tab" data-auth-tab="register">申请账号</button>
+      </div>
+
+      <!-- 登录面板 -->
+      <form class="auth-form" id="auth-pane-login">
+        <div class="auth-field">
+          <label for="login-username">用户名</label>
+          <input type="text" id="login-username" placeholder="请输入用户名" required autocomplete="username" />
+        </div>
+        <div class="auth-field">
+          <label for="login-password">登录密码</label>
+          <input type="password" id="login-password" placeholder="请输入密码" required autocomplete="current-password" />
+        </div>
+        <div class="auth-inline-links">
+          <label class="vlm-checkbox-row" style="margin:0;">
+            <input type="checkbox" id="login-remember" checked />
+            <span>14 天内保持登录</span>
+          </label>
+          <button type="button" class="text-link-btn" id="btn-goto-forgot">忘记密码？</button>
+        </div>
+        <div class="auth-error-msg hidden" id="login-error-msg"></div>
+        <button type="submit" class="tactile-btn btn-blue full-width auth-submit-btn" id="btn-submit-login">
+          进入我的独立图库
+        </button>
+      </form>
+
+      <!-- 申请账号面板 -->
+      <form class="auth-form hidden" id="auth-pane-register" autocomplete="off">
+        <div class="auth-hint-strip" id="register-mode-hint">
+          提交申请后将生成您的专属恢复密钥；管理员审核通过后即可登录独立图库空间。
+        </div>
+        <div class="auth-row-2">
+          <div class="auth-field">
+            <label for="reg-username">申请用户名</label>
+            <input type="text" id="reg-username" placeholder="小写字母/数字/下划线" required />
+          </div>
+          <div class="auth-field">
+            <label for="reg-display-name">显示昵称</label>
+            <input type="text" id="reg-display-name" placeholder="如：小李" />
+          </div>
+        </div>
+        <div class="auth-row-2">
+          <div class="auth-field">
+            <label for="reg-password">设置密码</label>
+            <input type="password" id="reg-password" placeholder="至少 6 位字符" required autocomplete="new-password" />
+          </div>
+          <div class="auth-field">
+            <label for="reg-password2">确认密码</label>
+            <input type="password" id="reg-password2" placeholder="再次输入密码" required autocomplete="new-password" />
+          </div>
+        </div>
+        <div class="auth-row-2">
+          <div class="auth-field">
+            <label for="reg-email">联系邮箱 (选填)</label>
+            <input type="email" id="reg-email" placeholder="选填，用于找回密码" />
+          </div>
+          <div class="auth-field">
+            <label for="reg-invite-code">邀请码 (选填)</label>
+            <input type="text" id="reg-invite-code" placeholder="有邀请码可免审即开" />
+          </div>
+        </div>
+        <div class="auth-field">
+          <label for="reg-note">申请备注 (选填)</label>
+          <input type="text" id="reg-note" placeholder="向管理员说明身份或需要访问的相册用途" />
+        </div>
+        <div class="auth-error-msg hidden" id="reg-error-msg"></div>
+        <button type="submit" class="tactile-btn btn-blue full-width auth-submit-btn" id="btn-submit-register">
+          提交账号申请
+        </button>
+      </form>
+
+      <!-- 忘记密码面板 (三重找回通道) -->
+      <div class="auth-form hidden" id="auth-pane-forgot">
+        <div class="auth-forgot-header">
+          <button type="button" class="ghost-btn compact-ghost" id="btn-back-to-login">
+            <span data-icon="chevronLeft" data-icon-size="13"></span>
+            <span>返回登录</span>
+          </button>
+          <strong>找回与重置密码</strong>
+        </div>
+
+        <div class="segmented-tabs auth-sub-tabs">
+          <button type="button" class="seg-tab active" data-forgot-tab="rk">恢复密钥重置</button>
+          <button type="button" class="seg-tab" data-forgot-tab="admin">申请管理员重置</button>
+          <button type="button" class="seg-tab" data-forgot-tab="email">邮箱验证码</button>
+        </div>
+
+        <!-- 通道 1: 离线个人恢复密钥重置 -->
+        <form class="auth-subpane" id="forgot-sub-rk" autocomplete="off">
+          <div class="auth-hint-strip">输入申请账号时保存的 <code>NASP-XXXX-...</code> 恢复密钥，离线即时重置密码。</div>
+          <div class="auth-field">
+            <label for="fg-rk-username">用户名</label>
+            <input type="text" id="fg-rk-username" placeholder="请输入用户名" required />
+          </div>
+          <div class="auth-field">
+            <label for="fg-rk-key">个人恢复密钥</label>
+            <input type="text" id="fg-rk-key" placeholder="NASP-XXXX-XXXX-XXXX-XXXX" required />
+          </div>
+          <div class="auth-row-2">
+            <div class="auth-field">
+              <label for="fg-rk-pw1">新密码</label>
+              <input type="password" id="fg-rk-pw1" placeholder="至少 6 位" required autocomplete="new-password" />
+            </div>
+            <div class="auth-field">
+              <label for="fg-rk-pw2">确认新密码</label>
+              <input type="password" id="fg-rk-pw2" placeholder="再次输入" required autocomplete="new-password" />
+            </div>
+          </div>
+          <button type="submit" class="tactile-btn btn-blue full-width auth-submit-btn">验证密钥并重置密码</button>
+        </form>
+
+        <!-- 通道 2: 向管理员申请一次性重置码 -->
+        <div class="auth-subpane hidden" id="forgot-sub-admin">
+          <form id="form-forgot-req-admin" class="auth-step-box">
+            <div class="step-label">第一步：向管理员提交重置申请</div>
+            <div class="auth-row-2">
+              <input type="text" id="fg-adm-username" placeholder="您的用户名" required />
+              <input type="text" id="fg-adm-note" placeholder="身份说明 (如：我是小李)" />
+            </div>
+            <button type="submit" class="secondary-btn full-width" style="margin-top:8px;">提交重置申请</button>
+          </form>
+
+          <form id="form-forgot-redeem-admin" class="auth-step-box" style="margin-top:10px;" autocomplete="off">
+            <div class="step-label">第二步：输入管理员签发的 8 位一次性重置码</div>
+            <div class="auth-row-2">
+              <input type="text" id="fg-code-username" placeholder="用户名" required />
+              <input type="text" id="fg-code-val" placeholder="8 位重置码 (如 1234-5678)" required />
+            </div>
+            <div class="auth-row-2" style="margin-top:8px;">
+              <input type="password" id="fg-code-pw1" placeholder="设置新密码 (≥6位)" required autocomplete="new-password" />
+              <input type="password" id="fg-code-pw2" placeholder="确认新密码" required autocomplete="new-password" />
+            </div>
+            <button type="submit" class="tactile-btn btn-blue full-width" style="margin-top:10px;">完成密码重置</button>
+          </form>
+        </div>
+
+        <!-- 通道 3: SMTP 邮箱验证码 -->
+        <form class="auth-subpane hidden" id="forgot-sub-email" autocomplete="off">
+          <div class="auth-hint-strip" id="forgot-email-hint">向账号绑定的邮箱发送 6 位数字验证码（10 分钟有效）。</div>
+          <div class="path-input-row" style="margin-bottom:8px;">
+            <input type="text" id="fg-em-username" placeholder="请输入已绑定邮箱的用户名" required />
+            <button type="button" class="secondary-btn compact-tactile" id="btn-send-email-otp">发送验证码</button>
+          </div>
+          <div class="auth-field">
+            <label for="fg-em-code">6 位邮箱验证码</label>
+            <input type="text" id="fg-em-code" placeholder="输入邮件中的 6 位数字" required />
+          </div>
+          <div class="auth-row-2">
+            <div class="auth-field">
+              <label for="fg-em-pw1">新密码</label>
+              <input type="password" id="fg-em-pw1" placeholder="至少 6 位" required autocomplete="new-password" />
+            </div>
+            <div class="auth-field">
+              <label for="fg-em-pw2">确认新密码</label>
+              <input type="password" id="fg-em-pw2" placeholder="再次输入" required autocomplete="new-password" />
+            </div>
+          </div>
+          <button type="submit" class="tactile-btn btn-blue full-width auth-submit-btn">验证并设置新密码</button>
+        </form>
+
+        <div class="auth-error-msg hidden" id="forgot-error-msg"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 离线恢复密钥安全展示弹窗 -->
+  <div class="modal-backdrop hidden" id="recovery-key-modal" role="dialog" aria-modal="true" aria-labelledby="rk-modal-title" style="z-index: 1200;">
+    <div class="modal-card glass-panel-3d modal-compact">
+      <div class="modal-header">
+        <div>
+          <h3 id="rk-modal-title">请妥善保存您的专属恢复密钥</h3>
+          <span class="modal-subtitle" id="rk-modal-subtitle">忘记密码时可在无网络/无邮件环境下直接凭此密钥自助重置密码（仅本次完整显示）</span>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="recovery-key-display" id="rk-code-box">NASP-XXXX-XXXX-XXXX-XXXX</div>
+        <div class="rk-actions-row">
+          <button type="button" class="secondary-btn" id="btn-copy-rk">
+            <span data-icon="copy" data-icon-size="14"></span>
+            <span>复制恢复密钥</span>
+          </button>
+          <button type="button" class="secondary-btn" id="btn-download-rk">
+            <span data-icon="download" data-icon-size="14"></span>
+            <span>下载密钥凭证 (.txt)</span>
+          </button>
+        </div>
+        <div class="modal-footer" style="margin-top: 16px;">
+          <button type="button" class="tactile-btn btn-blue full-width" id="btn-confirm-rk-saved">我已妥善保存</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 个人账户中心、修改密码与登录会话弹窗 -->
+  <div class="modal-backdrop hidden" id="account-modal" role="dialog" aria-modal="true" aria-labelledby="account-modal-title">
+    <div class="modal-card glass-panel-3d" style="max-width: 560px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="account-modal-title">个人账户与安全中心</h3>
+          <span class="modal-subtitle" id="account-modal-subtitle">您的数据与图库索引完全独立隔离</span>
+        </div>
+        <button class="icon-btn" id="btn-close-account-modal" type="button" aria-label="关闭" data-icon="close" data-icon-size="16"></button>
+      </div>
+      <div class="modal-body account-modal-body">
+        <!-- 个人资料与独立目录概览 -->
+        <form id="form-account-profile" class="guided-action-card" style="flex-direction:column;align-items:stretch;gap:10px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="gac-title">账户资料</span>
+            <span class="vlm-state-pill ready" id="acc-role-badge">个人用户</span>
+          </div>
+          <div class="auth-row-2">
+            <div class="auth-field">
+              <label>显示昵称</label>
+              <input type="text" id="acc-display-name" />
+            </div>
+            <div class="auth-field">
+              <label>绑定邮箱 (用于找回密码)</label>
+              <input type="email" id="acc-email" placeholder="选填" />
+            </div>
+          </div>
+          <div class="acc-private-path-box">
+            <span class="insp-label">个人独立相册物理目录：</span>
+            <code id="acc-private-path">—</code>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button type="submit" class="secondary-btn compact-tactile">保存资料</button>
+          </div>
+        </form>
+
+        <!-- 修改密码 -->
+        <form id="form-change-password" class="guided-action-card" style="flex-direction:column;align-items:stretch;gap:10px;" autocomplete="off">
+          <div class="gac-title">修改登录密码</div>
+          <div class="auth-field">
+            <input type="password" id="chg-old-pw" placeholder="当前登录密码" required autocomplete="current-password" />
+          </div>
+          <div class="auth-row-2">
+            <input type="password" id="chg-new-pw1" placeholder="新密码 (至少 6 位)" required autocomplete="new-password" />
+            <input type="password" id="chg-new-pw2" placeholder="确认新密码" required autocomplete="new-password" />
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <span class="gac-desc">修改成功后将自动下线其他设备上的历史会话</span>
+            <button type="submit" class="tactile-btn btn-blue compact-tactile">确认修改密码</button>
+          </div>
+        </form>
+
+        <!-- 重新生成恢复密钥 -->
+        <div class="guided-action-card">
+          <div class="gac-info">
+            <div class="gac-title">离线恢复密钥轮换</div>
+            <div class="gac-desc">若遗失原恢复密钥，可验证当前密码重新生成（旧密钥立即作废）</div>
+          </div>
+          <button type="button" class="secondary-btn compact-tactile" id="btn-rotate-rk">重新生成</button>
+        </div>
+
+        <!-- 活跃会话与退出登录 -->
+        <details class="glass-disclosure">
+          <summary>
+            <span>当前活跃登录设备</span>
+            <span data-icon="chevronDown" data-icon-size="14"></span>
+          </summary>
+          <div class="disclosure-body" id="account-sessions-list"></div>
+        </details>
+
+        <div class="modal-footer" style="justify-content:space-between;margin-top:6px;">
+          <button type="button" class="danger-outline-btn" id="btn-logout-account">
+            <span data-icon="logOut" data-icon-size="14"></span>
+            <span>退出当前账号</span>
+          </button>
+          <button type="button" class="secondary-btn" id="btn-done-account-modal">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 网页照片上传至个人独立空间弹窗 -->
+  <div class="modal-backdrop hidden" id="upload-modal" role="dialog" aria-modal="true" aria-labelledby="upload-modal-title">
+    <div class="modal-card glass-panel-3d modal-compact" style="max-width: 520px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="upload-modal-title">上传照片至个人私有空间</h3>
+          <span class="modal-subtitle">文件仅保存在您的独立图库目录中，其他用户不可见</span>
+        </div>
+        <button class="icon-btn" id="btn-close-upload-modal" type="button" aria-label="关闭" data-icon="close" data-icon-size="16"></button>
+      </div>
+      <div class="modal-body">
+        <div class="upload-dropzone" id="upload-dropzone">
+          <span data-icon="upload" data-icon-size="26"></span>
+          <strong>点击选择或拖拽照片至此区域</strong>
+          <span>支持 JPG、PNG、WebP、HEIC、RAW 及 Apple 实况配套 MOV 短片</span>
+          <input type="file" id="upload-files-input" multiple accept="image/*,.heic,.heif,.dng,.cr2,.cr3,.nef,.arw,.raf,.orf,.rw2,.mov,.mp4" class="hidden" />
+        </div>
+        <div class="upload-selected-summary hidden" id="upload-selected-summary"></div>
+        <div class="auth-field" style="margin-top:12px;">
+          <label for="upload-album-name">存入子相册目录名 (选填)</label>
+          <input type="text" id="upload-album-name" placeholder="留空默认按月份归档 (如：上传相册_2026-12)" />
+        </div>
+        <label class="vlm-checkbox-row" style="margin-top:10px;">
+          <input type="checkbox" id="upload-auto-scan" checked />
+          <span>上传完成后立即启动 AI 分类、人物聚类与地点提取</span>
+        </label>
+        <div class="modal-footer" style="margin-top:14px;">
+          <button type="button" class="secondary-btn" id="btn-cancel-upload">取消</button>
+          <button type="button" class="tactile-btn btn-blue" id="btn-confirm-upload">开始上传</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 管理员新增 / 编辑用户与目录白名单弹窗 -->
+  <div class="modal-backdrop hidden" id="admin-user-edit-modal" role="dialog" aria-modal="true" aria-labelledby="admin-edit-user-title" style="z-index: 1150;">
+    <div class="modal-card glass-panel-3d modal-compact" style="max-width: 520px;">
+      <div class="modal-header">
+        <div>
+          <h3 id="admin-edit-user-title">编辑用户与权限</h3>
+          <span class="modal-subtitle" id="admin-edit-user-sub">配置用户的角色、状态及允许挂载的 NAS 路径范围</span>
+        </div>
+        <button class="icon-btn" id="btn-close-admin-user-modal" type="button" aria-label="关闭" data-icon="close" data-icon-size="16"></button>
+      </div>
+      <form class="modal-body" id="form-admin-user-edit" autocomplete="off">
+        <input type="hidden" id="adm-edit-uid" />
+        <div class="auth-row-2" id="adm-create-uname-row">
+          <div class="auth-field">
+            <label>用户名</label>
+            <input type="text" id="adm-edit-username" placeholder="小写字母/数字/下划线" />
+          </div>
+          <div class="auth-field">
+            <label>显示昵称</label>
+            <input type="text" id="adm-edit-disp" placeholder="显示名称" />
+          </div>
+        </div>
+        <div class="auth-row-2">
+          <div class="auth-field">
+            <label>系统角色</label>
+            <select id="adm-edit-role" class="compact-select full-width">
+              <option value="user">普通用户 (独立空间)</option>
+              <option value="admin">系统管理员</option>
+            </select>
+          </div>
+          <div class="auth-field">
+            <label>账号状态</label>
+            <select id="adm-edit-status" class="compact-select full-width">
+              <option value="active">正常启用</option>
+              <option value="pending">待审核</option>
+              <option value="disabled">已停用</option>
+            </select>
+          </div>
+        </div>
+        <div class="auth-field" style="margin-top:10px;">
+          <label>登录密码 <span id="adm-pw-hint" style="font-weight:400;opacity:0.7;">(编辑时留空代表不修改)</span></label>
+          <input type="password" id="adm-edit-pw" placeholder="至少 6 位字符" autocomplete="new-password" />
+        </div>
+        <div class="auth-field" style="margin-top:10px;">
+          <label>授权挂载的 NAS / 宿主机目录白名单 (每行一个绝对路径)</label>
+          <textarea id="adm-edit-roots" rows="3" class="glass-textarea" placeholder="留空则该用户仅可使用自己的个人私有空间；&#10;例如：/mnt/nas/family_alice (管理员填 * 代表不限目录)"></textarea>
+        </div>
+        <label class="vlm-checkbox-row" style="margin-top:8px;">
+          <input type="checkbox" id="adm-edit-can-del-disk" />
+          <span>允许该用户对外部授权目录执行物理删盘（个人私有空间内默认始终可删）</span>
+        </label>
+        <div class="modal-footer" style="margin-top:14px;">
+          <button type="button" class="secondary-btn" id="btn-cancel-admin-user-modal">取消</button>
+          <button type="submit" class="tactile-btn btn-blue" id="btn-save-admin-user">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 轻提示 Toast -->
   <div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
 
-  <script src="/js/icons.js?v=apple_hig_v15"></script>
-  <script src="/js/photo_map.js?v=apple_hig_v15"></script>
-  <script src="/js/app.js?v=apple_hig_v15"></script>
+  <script src="/js/icons.js?v=apple_hig_v16"></script>
+  <script src="/js/photo_map.js?v=apple_hig_v16"></script>
+  <script src="/js/auth_ui.js?v=apple_hig_v16"></script>
+  <script src="/js/app.js?v=apple_hig_v16"></script>
 </body>
 </html>

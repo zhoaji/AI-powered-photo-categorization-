@@ -78,18 +78,36 @@ class PhotoPipeline:
         db: PhotoDatabase,
         vectors: VectorStore,
         registry: ModelRegistry,
+        *,
+        work_cache_dir: Path | None = None,
+        thumbs_dir: Path | None = None,
+        probe_dir: Path | None = None,
+        person_extractor: SFaceIdentityExtractor | None = None,
+        gpu_infer_lock: threading.RLock | threading.Lock | None = None,
     ) -> None:
         self.cfg = cfg
         self.db = db
         self.vectors = vectors
         self.registry = registry
-        self.scanner = NASScanner(cfg, db)
-        self.calibrator = LinearProbeCalibrator(cfg.resolve_path(cfg.runtime["models_dir"]))
-        self.fusion = FusionEngine(cfg, calibrator=self.calibrator)
-        self.person_extractor = SFaceIdentityExtractor(
-            models_dir=cfg.resolve_path(cfg.runtime["models_dir"]),
-            thumbs_dir=cfg.resolve_path(cfg.runtime["thumbs_dir"]),
+        self.work_cache_dir = work_cache_dir or cfg.resolve_path(cfg.runtime["work_cache_dir"])
+        self.thumbs_dir = thumbs_dir or cfg.resolve_path(cfg.runtime["thumbs_dir"])
+        self.work_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.thumbs_dir.mkdir(parents=True, exist_ok=True)
+        self.scanner = NASScanner(
+            cfg,
+            db,
+            work_cache_dir=self.work_cache_dir,
+            thumbs_dir=self.thumbs_dir,
         )
+        self.calibrator = LinearProbeCalibrator(
+            probe_dir or cfg.resolve_path(cfg.runtime["models_dir"])
+        )
+        self.fusion = FusionEngine(cfg, calibrator=self.calibrator)
+        self.person_extractor = person_extractor or SFaceIdentityExtractor(
+            models_dir=cfg.resolve_path(cfg.runtime["models_dir"]),
+            thumbs_dir=self.thumbs_dir,
+        )
+        self._gpu_lock = gpu_infer_lock or threading.RLock()
         self.events = PipelineEventBus()
         self._last_homes: list[dict[str, Any]] = []
         self._cancel_lock = threading.Lock()
@@ -359,15 +377,19 @@ class PhotoPipeline:
                 img_obj = Image.open(work_path).convert("RGB")
                 opened_here = True
             try:
-                if img_obj is not None:
-                    cached_faces = self.person_extractor.extract_verified_faces(
-                        pid, img_obj, accepted_cands
-                    )
-                    self.db.save_signal(
-                        pid, "sface_identities", sface_mid, {"faces": cached_faces}
-                    )
-                else:
-                    cached_faces = []
+                with self._gpu_lock:
+                    if img_obj is not None:
+                        cached_faces = self.person_extractor.extract_verified_faces(
+                            pid,
+                            img_obj,
+                            accepted_cands,
+                            avatars_dir=self.thumbs_dir / "avatars",
+                        )
+                        self.db.save_signal(
+                            pid, "sface_identities", sface_mid, {"faces": cached_faces}
+                        )
+                    else:
+                        cached_faces = []
             finally:
                 if opened_here and img_obj is not None:
                     img_obj.close()
@@ -397,8 +419,8 @@ class PhotoPipeline:
                 prepared = prepare_cached_images(
                     photo_id=pid,
                     file_path=src_file,
-                    work_cache_dir=self.cfg.resolve_path(rt["work_cache_dir"]),
-                    thumbs_dir=self.cfg.resolve_path(rt["thumbs_dir"]),
+                    work_cache_dir=self.work_cache_dir,
+                    thumbs_dir=self.thumbs_dir,
                     work_max_edge=int(rt.get("work_max_edge", 1280)),
                     long_image_ratio_thresh=float(rt.get("long_image_ratio_thresh", 2.2)),
                     long_image_min_short_edge=int(rt.get("long_image_min_short_edge", 720)),
@@ -444,7 +466,8 @@ class PhotoPipeline:
 
         # 1. Face Gate 1 detection (reused across embedding model upgrades!)
         if force_recompute or not self.db.has_signal(pid, "face_gate1", face_id):
-            face_sig = face_prov.detect(work_img, gate1_cfg)
+            with self._gpu_lock:
+                face_sig = face_prov.detect(work_img, gate1_cfg)
             face_payload = face_sig.to_dict()
             self.db.save_signal(pid, "face_gate1", face_id, face_payload)
         else:
@@ -460,7 +483,8 @@ class PhotoPipeline:
             ):
                 with Image.open(photo_row["upper_img_path"]) as u_img:
                     ocr_target_img = u_img.convert("RGB")
-            text_sig = text_prov.detect_layout(ocr_target_img)
+            with self._gpu_lock:
+                text_sig = text_prov.detect_layout(ocr_target_img)
             self.db.save_signal(pid, "text_det", text_id, text_sig.to_dict())
 
         # 3. Batched Vision Embedding pass: [full_img, sky_upper_crop, (upper_slice, mid_slice), *gate1_face_crops]
@@ -493,7 +517,8 @@ class PhotoPipeline:
                     expand_and_crop_face(work_img, cand["bbox_xyxy"], expand_ratio=expand_ratio)
                 )
 
-            emb_outs = emb_prov.embed_images(batch_imgs)
+            with self._gpu_lock:
+                emb_outs = emb_prov.embed_images(batch_imgs)
             cursor = 0
             global_vec = emb_outs[cursor].vector
             cursor += 1
@@ -559,14 +584,15 @@ class PhotoPipeline:
                 force_recompute or not self.db.has_signal(pid, "vlm_classify", verifier.model_id)
             ):
                 try:
-                    vlm_res = verifier.classify_photo_9cat(
-                        work_img,
-                        context_hints={
-                            "has_camera_exif": bool(photo_row.get("has_camera_exif")),
-                            "trip_id": photo_row.get("trip_id"),
-                            "existing_tags": [t["tag"] for t in applied],
-                        },
-                    )
+                    with self._gpu_lock:
+                        vlm_res = verifier.classify_photo_9cat(
+                            work_img,
+                            context_hints={
+                                "has_camera_exif": bool(photo_row.get("has_camera_exif")),
+                                "trip_id": photo_row.get("trip_id"),
+                                "existing_tags": [t["tag"] for t in applied],
+                            },
+                        )
                     if vlm_res is not None:
                         self.db.save_signal(pid, "vlm_classify", verifier.model_id, vlm_res)
                         signals["vlm_classify"] = {"model_id": verifier.model_id, "payload": vlm_res}
@@ -982,8 +1008,10 @@ class PhotoPipeline:
                         raise FileNotFoundError(f"Image not accessible for {pid[:8]}")
 
                     with Image.open(work_p) as im:
+                        rgb_im = im.convert("RGB")
+                    with self._gpu_lock:
                         vlm_res = verifier.classify_photo_9cat(
-                            im.convert("RGB"),
+                            rgb_im,
                             context_hints={
                                 "has_camera_exif": bool(p_row.get("has_camera_exif")),
                                 "trip_id": p_row.get("trip_id"),

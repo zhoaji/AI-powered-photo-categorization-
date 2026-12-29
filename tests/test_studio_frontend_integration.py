@@ -44,9 +44,17 @@ def test_merged_studio_ui_and_full_workflow(tmp_path: Path) -> None:
     assert r_index.status_code == 200
     assert "NAS Photo Studio" in r_index.text
     assert "glass-panel-3d" in r_index.text
+    assert "brand-logo-img" in r_index.text
+    assert "/assets/app-icon-192.png" in r_index.text
     assert client.get("/css/style.css").status_code == 200
     assert client.get("/js/icons.js").status_code == 200
     assert client.get("/js/app.js").status_code == 200
+    assert client.get("/favicon.ico").status_code == 200
+    assert client.get("/assets/app-icon.png").status_code == 200
+    assert client.get("/assets/app-icon-192.png").status_code == 200
+    assert client.get("/assets/favicon-32x32.png").status_code == 200
+    assert client.get("/assets/apple-touch-icon.png").status_code == 200
+    assert client.get("/assets/site.webmanifest").status_code == 200
 
     # 2. Verify filesystem browser endpoint
     album_dir = tmp_path / "my_album"

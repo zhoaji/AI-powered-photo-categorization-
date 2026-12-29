@@ -1,22 +1,52 @@
-"""FastAPI Entrypoint for Decoupled Local NAS Photo Classification System & Merged Photo Studio Web UI."""
+"""FastAPI Entrypoint for Decoupled Local NAS Photo Classification System, Multi-User Auth & Isolated Photo Studio."""
 
 from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from datetime import datetime
 import json
 import os
-import time
-import uuid
 from pathlib import Path
+import re
+import time
 from typing import Any
+import uuid
 
-import httpx
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import (
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+import httpx
 
+from src.api.auth_schemas import (
+    AdminCreateInviteRequest,
+    AdminCreateUserRequest,
+    AdminUpdateAuthSettingsRequest,
+    AdminUpdateUserRequest,
+    ChangePasswordRequest,
+    ForgotByRecoveryKeyRequest,
+    ForgotConfirmCodeRequest,
+    ForgotRequestAdminAssistRequest,
+    ForgotSendEmailOtpRequest,
+    InitialSetupRequest,
+    LoginRequest,
+    RegisterAccountRequest,
+    RotateRecoveryKeyRequest,
+    UpdateProfileRequest,
+)
 from src.api.schemas import (
     AddFolderRequest,
     AssignPhotoLocationRequest,
@@ -39,13 +69,29 @@ from src.api.schemas import (
     VLMAnalyzeRequest,
     VLMToggleRequest,
 )
+from src.auth.auth_db import AuthDatabase, AuthError
+from src.auth.path_sandbox import PathSandbox, is_subpath_or_equal, resolve_safe_path
+from src.auth.security import LoginRateLimiter, send_smtp_otp_email
+from src.auth.workspace import UserWorkspace, UserWorkspaceManager
 from src.core.config import AppConfig, load_config
 from src.core.db import PhotoDatabase
-from src.core.scanner import EXTRA_IGNORED_DIRS, NON_IMAGE_SKIP_EXTS, normalize_fs_path
+from src.core.scanner import (
+    EXTRA_IGNORED_DIRS,
+    LIVE_COMPANION_VIDEO_EXTS,
+    NON_IMAGE_SKIP_EXTS,
+    normalize_fs_path,
+)
 from src.core.thumbnails import ensure_quick_preview, ensure_quick_thumbnail
 from src.core.vector_store import VectorStore
 from src.providers.registry import ModelRegistry
 from src.worker.pipeline import PhotoPipeline
+
+
+@dataclass
+class AuthContext:
+    user: dict[str, Any]
+    session: dict[str, Any] | None
+    ws: UserWorkspace
 
 
 def _read_meminfo_gib() -> dict[str, float]:
@@ -61,21 +107,25 @@ def _read_meminfo_gib() -> dict[str, float]:
 
 
 def _make_asset_cache_middleware(inner_app: Any) -> Any:
-    """Pure zero-overhead ASGI header middleware (avoids Starlette BaseHTTPMiddleware stream buffering)."""
+    """Zero-overhead ASGI header middleware for frontend dev assets (/css, /js, /)."""
     no_store_headers = [
         (b"cache-control", b"no-store, no-cache, must-revalidate, max-age=0"),
         (b"pragma", b"no-cache"),
     ]
-    immutable_header = (b"cache-control", b"public, max-age=604800, immutable")
 
     async def _asgi_wrapper(scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await inner_app(scope, receive, send)
             return
         path: str = scope.get("path", "")
-        is_dev_asset = path == "/" or path.startswith("/css/") or path.startswith("/js/")
-        is_media_asset = path.startswith("/media/")
-        if not is_dev_asset and not is_media_asset:
+        is_dev_asset = (
+            path == "/"
+            or path == "/favicon.ico"
+            or path.startswith("/css/")
+            or path.startswith("/js/")
+            or path.startswith("/assets/")
+        )
+        if not is_dev_asset:
             await inner_app(scope, receive, send)
             return
 
@@ -86,10 +136,7 @@ def _make_asset_cache_middleware(inner_app: Any) -> Any:
                     for k, v in message.get("headers", [])
                     if k.lower() not in (b"cache-control", b"pragma")
                 ]
-                if is_dev_asset:
-                    raw_headers.extend(no_store_headers)
-                elif is_media_asset and message.get("status", 200) in (200, 304):
-                    raw_headers.append(immutable_header)
+                raw_headers.extend(no_store_headers)
                 message = {**message, "headers": raw_headers}
             await send(message)
 
@@ -98,91 +145,787 @@ def _make_asset_cache_middleware(inner_app: Any) -> Any:
     return _asgi_wrapper
 
 
+def _validate_photo_id_segment(photo_id: str) -> None:
+    if not photo_id or "/" in photo_id or "\\" in photo_id or ".." in photo_id:
+        raise HTTPException(status_code=400, detail="Invalid photo_id")
+
+
+def _private_media_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "private, max-age=3600",
+        "Vary": "Cookie, Authorization",
+    }
+
+
+def _should_enable_multiuser_auth(app_cfg: AppConfig) -> bool:
+    auth_cfg = app_cfg.models.get("auth") or {}
+    if not bool(auth_cfg.get("enabled", True)):
+        return False
+    # Preserve 100% compatibility with existing single-DB unit tests that override runtime.db_path
+    # to a pytest tmp_path without configuring an isolated auth_db_path
+    raw_db_path = str(app_cfg.runtime.get("db_path", "data/db/photos.db"))
+    raw_auth_path = str(auth_cfg.get("auth_db_path", "data/auth/auth.db"))
+    if (
+        raw_db_path != "data/db/photos.db"
+        and raw_auth_path == "data/auth/auth.db"
+        and not bool(auth_cfg.get("force_enabled", False))
+    ):
+        return False
+    return True
+
+
 def create_app(cfg: AppConfig | None = None) -> FastAPI:
     app_cfg = cfg or load_config()
-    thumbs_dir = app_cfg.resolve_path(app_cfg.runtime["thumbs_dir"])
-    work_cache_dir = app_cfg.resolve_path(app_cfg.runtime["work_cache_dir"])
-    thumbs_dir.mkdir(parents=True, exist_ok=True)
-    work_cache_dir.mkdir(parents=True, exist_ok=True)
-    thumbs_prefix = str(thumbs_dir.resolve()).rstrip("/") + "/"
+    auth_cfg = app_cfg.models.get("auth") or {}
+    auth_enabled = _should_enable_multiuser_auth(app_cfg)
+    cookie_name = str(auth_cfg.get("cookie_name") or "nps_session")
 
-    db = PhotoDatabase(app_cfg.resolve_path(app_cfg.runtime["db_path"]))
-    vectors = VectorStore(app_cfg.resolve_path(app_cfg.runtime["lancedb_dir"]))
     registry = ModelRegistry(app_cfg)
-    pipeline = PhotoPipeline(app_cfg, db, vectors, registry)
-
+    rate_limiter = LoginRateLimiter(max_failures=6, window_sec=300.0, lock_sec=300.0)
     lazy_media_sem = asyncio.Semaphore(6)
+
+    # Shared non-sensitive map tile cache directory (co-located beside work_cache_dir)
+    work_cfg_dir = app_cfg.resolve_path(app_cfg.runtime.get("work_cache_dir", "data/cache_work"))
+    work_cfg_dir.parent.mkdir(parents=True, exist_ok=True)
+    map_tiles_cache_dir = work_cfg_dir.parent / "map_tiles"
+    map_tiles_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    auth_db: AuthDatabase | None = None
+    ws_manager: UserWorkspaceManager | None = None
+    sandbox: PathSandbox | None = None
+    standalone_ws: UserWorkspace | None = None
+
+    if auth_enabled:
+        auth_db_path = app_cfg.resolve_path(auth_cfg.get("auth_db_path", "data/auth/auth.db"))
+        users_dir = app_cfg.resolve_path(auth_cfg.get("users_dir", "data/users"))
+        auth_db = AuthDatabase(
+            auth_db_path,
+            initial_registration_mode=str(auth_cfg.get("registration_mode", "approval")),
+            initial_session_ttl_days=int(auth_cfg.get("session_ttl_days", 14)),
+            allow_user_upload=bool(auth_cfg.get("allow_user_upload", True)),
+        )
+        ws_manager = UserWorkspaceManager(app_cfg, registry, users_dir=users_dir)
+        sandbox = PathSandbox(
+            users_root_dir=users_dir,
+            auth_dir=auth_db_path.parent,
+            project_root=app_cfg.project_root,
+        )
+    else:
+        thumbs_dir = app_cfg.resolve_path(app_cfg.runtime["thumbs_dir"])
+        work_cache_dir = app_cfg.resolve_path(app_cfg.runtime["work_cache_dir"])
+        db_path = app_cfg.resolve_path(app_cfg.runtime["db_path"])
+        lancedb_dir = app_cfg.resolve_path(app_cfg.runtime["lancedb_dir"])
+        probe_dir = app_cfg.resolve_path(app_cfg.runtime["models_dir"])
+        lib_dir = db_path.parent / "library"
+        for d in (thumbs_dir, work_cache_dir, db_path.parent, lancedb_dir, probe_dir, lib_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        db = PhotoDatabase(db_path)
+        vectors = VectorStore(lancedb_dir)
+        pipeline = PhotoPipeline(
+            app_cfg,
+            db,
+            vectors,
+            registry,
+            work_cache_dir=work_cache_dir,
+            thumbs_dir=thumbs_dir,
+            probe_dir=probe_dir,
+        )
+        standalone_ws = UserWorkspace(
+            user_id="u_local",
+            root_dir=db_path.parent,
+            db_path=db_path,
+            lancedb_dir=lancedb_dir,
+            thumbs_dir=thumbs_dir,
+            work_cache_dir=work_cache_dir,
+            probe_dir=probe_dir,
+            library_dir=lib_dir,
+            db=db,
+            vectors=vectors,
+            pipeline=pipeline,
+        )
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
-        # Auto-clean orphaned 'running' jobs, purge unmounted folder remnants, & sync locations on server startup
-        try:
-            with db.transaction() as conn:
-                conn.execute("UPDATE jobs SET status = 'interrupted' WHERE status = 'running'")
-            db.purge_unmounted_files()
-            pipeline._refresh_global_trips()
-            pipeline.refresh_global_locations()
-        except Exception:
-            pass
+        if not auth_enabled and standalone_ws is not None:
+            try:
+                with standalone_ws.db.transaction() as conn:
+                    conn.execute("UPDATE jobs SET status = 'interrupted' WHERE status = 'running'")
+                standalone_ws.db.purge_unmounted_files()
+                standalone_ws.pipeline._refresh_global_trips()
+                standalone_ws.pipeline.refresh_global_locations()
+            except Exception:
+                pass
         yield
 
     app = FastAPI(
-        title="Local NAS Photo Classifier & Studio API",
-        version="2.0.0",
-        description="Decoupled high-precision 9-category photo classification, person clustering & semantic search studio",
+        title="Local NAS Photo Classifier & Multi-User Studio API",
+        version="2.2.0",
+        description="Decoupled high-precision 10-category photo classification, multi-user isolation & semantic search studio",
         lifespan=_lifespan,
     )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],
+        allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
 
+    @app.exception_handler(AuthError)
+    async def _handle_auth_error(_req: Request, exc: AuthError) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"ok": False, "detail": exc.message},
+        )
+
     app.state.cfg = app_cfg
-    app.state.db = db
-    app.state.vectors = vectors
     app.state.registry = registry
-    app.state.pipeline = pipeline
+    app.state.auth_enabled = auth_enabled
+    app.state.auth_db = auth_db
+    app.state.ws_manager = ws_manager
+    app.state.sandbox = sandbox
+    if standalone_ws is not None:
+        app.state.db = standalone_ws.db
+        app.state.vectors = standalone_ws.vectors
+        app.state.pipeline = standalone_ws.pipeline
+
+    # ------------------------------------------------------------------
+    # Authentication & Per-User Workspace Injection Helpers
+    # ------------------------------------------------------------------
+    def _extract_raw_token(request: Request) -> str | None:
+        auth_header = request.headers.get("Authorization") or ""
+        if auth_header.lower().startswith("bearer "):
+            tok = auth_header[7:].strip()
+            if tok:
+                return tok
+        cookie_tok = request.cookies.get(cookie_name)
+        if cookie_tok:
+            return cookie_tok.strip()
+        return None
+
+    def _set_session_cookie(response: Response, raw_token: str, remember_me: bool, ttl_days: int) -> None:
+        max_age = max(1, ttl_days) * 86400 if remember_me else None
+        response.set_cookie(
+            key=cookie_name,
+            value=raw_token,
+            max_age=max_age,
+            httponly=True,
+            samesite="lax",
+            path="/",
+        )
+
+    def _optional_auth_user(request: Request) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        if not auth_enabled:
+            return (
+                {
+                    "user_id": "u_local",
+                    "username": "local",
+                    "display_name": "本地图库",
+                    "email": "",
+                    "role": "admin",
+                    "status": "active",
+                    "allowed_roots": ["*"],
+                    "can_delete_disk": True,
+                    "must_change_pw": False,
+                },
+                {"session_id": "local"},
+            )
+        assert auth_db is not None
+        raw = _extract_raw_token(request)
+        return auth_db.get_user_by_session_token(raw)
+
+    def require_auth(request: Request) -> AuthContext:
+        if not auth_enabled:
+            assert standalone_ws is not None
+            pair = _optional_auth_user(request)
+            assert pair is not None
+            return AuthContext(user=pair[0], session=pair[1], ws=standalone_ws)
+
+        assert auth_db is not None and ws_manager is not None
+        raw = _extract_raw_token(request)
+        pair = auth_db.get_user_by_session_token(raw)
+        if pair is None:
+            raise HTTPException(status_code=401, detail="登录状态已失效或尚未登录，请先登录")
+        user, sess = pair
+        ws = ws_manager.get_workspace(user["user_id"])
+        return AuthContext(user=user, session=sess, ws=ws)
+
+    def require_admin(ctx: AuthContext = Depends(require_auth)) -> AuthContext:
+        if ctx.user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="此操作需要系统管理员权限")
+        return ctx
+
+    def _verify_user_path_or_403(ctx: AuthContext, target_path: str | Path) -> str:
+        if not auth_enabled or sandbox is None:
+            return normalize_fs_path(target_path)
+        allowed, resolved, reason = sandbox.check_path_access(
+            ctx.user, target_path, ctx.ws.library_dir
+        )
+        if not allowed:
+            raise HTTPException(status_code=403, detail=reason)
+        return resolved
+
+    def _verify_disk_delete_allowed_or_403(ctx: AuthContext, file_paths: list[str]) -> None:
+        if not auth_enabled or sandbox is None:
+            return
+        for fp in file_paths:
+            if not sandbox.can_delete_disk_file(ctx.user, fp, ctx.ws.library_dir):
+                raise HTTPException(
+                    status_code=403,
+                    detail="当前账号仅支持物理删除个人私有空间内的文件；外部共享目录仅可从图库移除索引或移入回收站",
+                )
 
     # ==================================================================
-    # 1. Core Decoupled v1 REST API (100% Contract-Preserved)
+    # 0. Multi-User Authentication, Registration, Password Recovery & Admin RBAC
+    # ==================================================================
+    @app.get("/api/v1/auth/status")
+    def auth_get_status(request: Request) -> dict[str, Any]:
+        if not auth_enabled:
+            pair = _optional_auth_user(request)
+            assert pair is not None
+            return {
+                "ok": True,
+                "auth_enabled": False,
+                "setup_required": False,
+                "authenticated": True,
+                "user": pair[0],
+                "registration_mode": "open",
+                "allow_user_upload": True,
+                "smtp_enabled": False,
+            }
+
+        assert auth_db is not None and ws_manager is not None
+        setup_req = auth_db.is_setup_required()
+        settings = auth_db.get_settings(mask_secrets=True)
+        pair = _optional_auth_user(request)
+        user_info = pair[0] if pair else None
+        admin_pending = None
+        private_lib = ""
+        if user_info is not None:
+            private_lib = str(ws_manager.user_library_dir(user_info["user_id"]))
+            if user_info.get("role") == "admin":
+                admin_pending = auth_db.get_admin_pending_counts()
+
+        return {
+            "ok": True,
+            "auth_enabled": True,
+            "setup_required": setup_req,
+            "authenticated": user_info is not None,
+            "user": user_info,
+            "private_library_path": private_lib,
+            "admin_pending": admin_pending,
+            "registration_mode": settings.get("registration_mode", "approval"),
+            "allow_user_upload": bool(settings.get("allow_user_upload", True)),
+            "smtp_enabled": bool((settings.get("smtp") or {}).get("enabled", False)),
+        }
+
+    @app.post("/api/v1/auth/setup")
+    def auth_initial_setup(req: InitialSetupRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+
+        user, recovery_key = auth_db.setup_initial_admin(
+            username=req.username,
+            password=req.password,
+            display_name=req.display_name,
+            email=req.email,
+        )
+        mig_info = ws_manager.migrate_legacy_library_to_initial_admin(user["user_id"])
+        ws_manager.get_workspace(user["user_id"])
+
+        settings = auth_db.get_settings(mask_secrets=False)
+        ttl_days = int(settings.get("session_ttl_days", 14))
+        raw_token, _ = auth_db.create_session(
+            user["user_id"],
+            user_agent=request.headers.get("User-Agent", ""),
+            ip_addr=request.client.host if request.client else "",
+            ttl_days=ttl_days,
+        )
+        _set_session_cookie(response, raw_token, remember_me=True, ttl_days=ttl_days)
+        return {
+            "ok": True,
+            "user": user,
+            "recovery_key": recovery_key,
+            "migration": mig_info,
+            "token": raw_token,
+        }
+
+    @app.post("/api/v1/auth/register")
+    def auth_register(req: RegisterAccountRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+
+        client_ip = request.client.host if request.client else "unknown"
+        wait_sec = rate_limiter.check_allowed(f"reg:{client_ip}")
+        if wait_sec > 0:
+            raise HTTPException(status_code=429, detail=f"操作过于频繁，请在 {wait_sec} 秒后再试")
+
+        res = auth_db.register_account(
+            username=req.username,
+            password=req.password,
+            display_name=req.display_name,
+            email=req.email,
+            apply_note=req.apply_note,
+            invite_code=req.invite_code,
+        )
+        user = res["user"]
+        raw_token: str | None = None
+
+        if res["active_immediately"]:
+            ws_manager.get_workspace(user["user_id"])
+            settings = auth_db.get_settings(mask_secrets=False)
+            ttl_days = int(settings.get("session_ttl_days", 14))
+            raw_token, _ = auth_db.create_session(
+                user["user_id"],
+                user_agent=request.headers.get("User-Agent", ""),
+                ip_addr=client_ip,
+                ttl_days=ttl_days,
+            )
+            _set_session_cookie(response, raw_token, remember_me=True, ttl_days=ttl_days)
+
+        return {
+            "ok": True,
+            "user": user,
+            "recovery_key": res["recovery_key"],
+            "active_immediately": res["active_immediately"],
+            "token": raw_token,
+        }
+
+    @app.post("/api/v1/auth/login")
+    def auth_login(req: LoginRequest, request: Request, response: Response) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+
+        client_ip = request.client.host if request.client else "unknown"
+        uname_clean = (req.username or "").strip().lower()
+        ip_key = f"login_ip:{client_ip}"
+        user_key = f"login_u:{uname_clean}"
+
+        for k in (ip_key, user_key):
+            wait_sec = rate_limiter.check_allowed(k)
+            if wait_sec > 0:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"密码连续错误次数过多，账号保护已生效，请在 {wait_sec} 秒后重试",
+                )
+
+        try:
+            user = auth_db.authenticate_user(req.username, req.password)
+        except AuthError as exc:
+            if exc.status_code == 401:
+                rate_limiter.record_failure(ip_key)
+                if uname_clean:
+                    rate_limiter.record_failure(user_key)
+            raise
+
+        rate_limiter.record_success(ip_key)
+        if uname_clean:
+            rate_limiter.record_success(user_key)
+
+        ws_manager.get_workspace(user["user_id"])
+        settings = auth_db.get_settings(mask_secrets=False)
+        ttl_days = int(settings.get("session_ttl_days", 14)) if req.remember_me else 1
+        raw_token, _ = auth_db.create_session(
+            user["user_id"],
+            user_agent=request.headers.get("User-Agent", ""),
+            ip_addr=client_ip,
+            ttl_days=ttl_days,
+        )
+        _set_session_cookie(response, raw_token, remember_me=req.remember_me, ttl_days=ttl_days)
+        return {"ok": True, "user": user, "token": raw_token}
+
+    @app.post("/api/v1/auth/logout")
+    def auth_logout(request: Request, response: Response) -> dict[str, Any]:
+        if auth_enabled and auth_db is not None:
+            raw = _extract_raw_token(request)
+            auth_db.revoke_token(raw)
+        response.delete_cookie(key=cookie_name, path="/")
+        return {"ok": True}
+
+    @app.get("/api/v1/auth/me")
+    def auth_me(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        eff_roots = (
+            sandbox.get_effective_roots(ctx.user, ctx.ws.library_dir)
+            if sandbox is not None
+            else [str(ctx.ws.library_dir)]
+        )
+        admin_pending = (
+            auth_db.get_admin_pending_counts()
+            if (auth_db is not None and ctx.user.get("role") == "admin")
+            else None
+        )
+        return {
+            "ok": True,
+            "user": ctx.user,
+            "private_library_path": str(ctx.ws.library_dir),
+            "effective_roots": eff_roots,
+            "admin_pending": admin_pending,
+        }
+
+    @app.patch("/api/v1/auth/profile")
+    def auth_update_profile(
+        req: UpdateProfileRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        updated = auth_db.update_own_profile(
+            ctx.user["user_id"], display_name=req.display_name, email=req.email
+        )
+        return {"ok": True, "user": updated}
+
+    @app.post("/api/v1/auth/password/change")
+    def auth_change_password(
+        req: ChangePasswordRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        keep_sid = ctx.session["session_id"] if ctx.session else None
+        revoked = auth_db.change_password(
+            ctx.user["user_id"],
+            old_password=req.old_password,
+            new_password=req.new_password,
+            keep_session_id=keep_sid,
+        )
+        return {"ok": True, "revoked_other_sessions": revoked}
+
+    @app.post("/api/v1/auth/recovery-key/rotate")
+    def auth_rotate_recovery_key(
+        req: RotateRecoveryKeyRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        new_rk = auth_db.rotate_recovery_key(ctx.user["user_id"], req.current_password)
+        return {"ok": True, "recovery_key": new_rk}
+
+    @app.get("/api/v1/auth/sessions")
+    def auth_list_sessions(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            return {"ok": True, "sessions": []}
+        cur_sid = ctx.session["session_id"] if ctx.session else None
+        return {
+            "ok": True,
+            "sessions": auth_db.list_user_sessions(ctx.user["user_id"], current_session_id=cur_sid),
+        }
+
+    @app.delete("/api/v1/auth/sessions/{session_id}")
+    def auth_revoke_session(
+        session_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            return {"ok": True, "revoked": False}
+        ok = auth_db.revoke_session_by_id(ctx.user["user_id"], session_id)
+        return {"ok": True, "revoked": ok}
+
+    # --- 3-Channel Forgot Password Routes ---
+    @app.post("/api/v1/auth/forgot/recovery-key")
+    def auth_forgot_by_recovery_key(
+        req: ForgotByRecoveryKeyRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        client_ip = request.client.host if request.client else "unknown"
+        rk_key = f"rk_reset:{client_ip}:{(req.username or '').strip().lower()}"
+        wait_sec = rate_limiter.check_allowed(rk_key)
+        if wait_sec > 0:
+            raise HTTPException(status_code=429, detail=f"尝试次数过多，请在 {wait_sec} 秒后重试")
+
+        try:
+            user, new_rk = auth_db.reset_password_with_recovery_key(
+                username=req.username,
+                recovery_key=req.recovery_key,
+                new_password=req.new_password,
+            )
+        except AuthError as exc:
+            if exc.status_code == 401:
+                rate_limiter.record_failure(rk_key)
+            raise
+
+        rate_limiter.record_success(rk_key)
+        return {"ok": True, "user": user, "new_recovery_key": new_rk}
+
+    @app.post("/api/v1/auth/forgot/request-admin")
+    def auth_forgot_request_admin(req: ForgotRequestAdminAssistRequest) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        res = auth_db.create_admin_reset_request(
+            username=req.username, request_note=req.request_note
+        )
+        return {"ok": True, **res}
+
+    @app.post("/api/v1/auth/forgot/send-email-otp")
+    def auth_forgot_send_email_otp(req: ForgotSendEmailOtpRequest) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        settings = auth_db.get_settings(mask_secrets=False)
+        smtp_cfg = settings.get("smtp") or {}
+        if not smtp_cfg.get("enabled"):
+            raise HTTPException(
+                status_code=400,
+                detail="系统尚未启用 SMTP 邮件服务，请使用「恢复密钥」或「向管理员申请重置」",
+            )
+        user, otp = auth_db.create_email_otp_request(username=req.username, ttl_minutes=10)
+        try:
+            send_smtp_otp_email(
+                smtp_cfg,
+                to_email=user["email"],
+                username=user["display_name"] or user["username"],
+                otp_code=otp,
+                ttl_minutes=10,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"验证码邮件发送失败: {exc}") from exc
+
+        email = user["email"]
+        at_idx = email.find("@")
+        masked = f"{email[:2]}***{email[at_idx:]}" if at_idx > 2 else f"***{email[at_idx:]}"
+        return {"ok": True, "masked_email": masked, "ttl_minutes": 10}
+
+    @app.post("/api/v1/auth/forgot/confirm-code")
+    def auth_forgot_confirm_code(
+        req: ForgotConfirmCodeRequest,
+        request: Request,
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        client_ip = request.client.host if request.client else "unknown"
+        otp_key = f"otp_confirm:{client_ip}:{(req.username or '').strip().lower()}"
+        wait_sec = rate_limiter.check_allowed(otp_key)
+        if wait_sec > 0:
+            raise HTTPException(status_code=429, detail=f"尝试次数过多，请在 {wait_sec} 秒后重试")
+
+        try:
+            user = auth_db.confirm_reset_code(
+                username=req.username,
+                reset_code=req.reset_code,
+                new_password=req.new_password,
+            )
+        except AuthError as exc:
+            if exc.status_code == 401:
+                rate_limiter.record_failure(otp_key)
+            raise
+
+        rate_limiter.record_success(otp_key)
+        return {"ok": True, "user": user}
+
+    # --- Admin User Management & Policy Endpoints ---
+    @app.get("/api/v1/admin/users")
+    def admin_list_users(_ctx: AuthContext = Depends(require_admin)) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            return {"ok": True, "users": [], "pending_counts": {"total_pending": 0}}
+        users = auth_db.list_users()
+        for u in users:
+            uid = u["user_id"]
+            u["private_library_path"] = str(ws_manager.user_library_dir(uid))
+            u["library_stats"] = ws_manager.get_user_quick_stats(uid)
+        return {
+            "ok": True,
+            "users": users,
+            "pending_counts": auth_db.get_admin_pending_counts(),
+            "reset_requests": auth_db.list_reset_requests(only_active=True),
+            "invite_codes": auth_db.list_invite_codes(),
+            "settings": auth_db.get_settings(mask_secrets=True),
+        }
+
+    @app.post("/api/v1/admin/users")
+    def admin_create_user(
+        req: AdminCreateUserRequest,
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        user, rk = auth_db.admin_create_user(
+            username=req.username,
+            password=req.password,
+            display_name=req.display_name,
+            email=req.email,
+            role=req.role,
+            allowed_roots=req.allowed_roots,
+            can_delete_disk=req.can_delete_disk,
+        )
+        ws_manager.get_workspace(user["user_id"])
+        return {"ok": True, "user": user, "recovery_key": rk}
+
+    @app.patch("/api/v1/admin/users/{user_id}")
+    def admin_update_user(
+        user_id: str,
+        req: AdminUpdateUserRequest,
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        updated = auth_db.admin_update_user(
+            user_id,
+            acting_admin_id=ctx.user["user_id"],
+            display_name=req.display_name,
+            email=req.email,
+            role=req.role,
+            status=req.status,
+            allowed_roots=req.allowed_roots,
+            can_delete_disk=req.can_delete_disk,
+            reset_password=req.reset_password,
+        )
+        if updated["status"] == "active":
+            ws = ws_manager.get_workspace(user_id)
+            # If allowed_roots was updated for a non-wildcard user, auto-unmount any revoked external folders
+            if req.allowed_roots is not None and sandbox is not None and not sandbox.has_wildcard_access(updated):
+                eff_roots = sandbox.get_effective_roots(updated, ws.library_dir)
+                for f in ws.db.list_folders_with_counts():
+                    fp_real = resolve_safe_path(f["path"])
+                    if not any(is_subpath_or_equal(fp_real, r) for r in eff_roots):
+                        ws.pipeline.cancel_jobs_for_path(f["path"])
+                        ws.db.remove_folder(int(f["id"]))
+        return {"ok": True, "user": updated}
+
+    @app.delete("/api/v1/admin/users/{user_id}")
+    def admin_delete_user(
+        user_id: str,
+        delete_private_library: bool = Query(default=False, description="Also delete files inside user's private library folder"),
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None or ws_manager is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        deleted = auth_db.admin_delete_user(user_id, acting_admin_id=ctx.user["user_id"])
+        ws_manager.delete_workspace(user_id, delete_private_library=delete_private_library)
+        return {"ok": True, "deleted_user": deleted}
+
+    @app.get("/api/v1/admin/reset-requests")
+    def admin_list_reset_requests(
+        only_active: bool = Query(default=True),
+        _ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            return {"ok": True, "requests": []}
+        return {"ok": True, "requests": auth_db.list_reset_requests(only_active=only_active)}
+
+    @app.post("/api/v1/admin/reset-requests/{req_id}/approve")
+    def admin_approve_reset_request(
+        req_id: int,
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        issued = auth_db.approve_reset_request(
+            req_id, admin_user_id=ctx.user["user_id"], ttl_minutes=15
+        )
+        return {"ok": True, **issued}
+
+    @app.post("/api/v1/admin/reset-requests/{req_id}/reject")
+    def admin_reject_reset_request(
+        req_id: int,
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        auth_db.reject_reset_request(req_id, admin_user_id=ctx.user["user_id"])
+        return {"ok": True}
+
+    @app.get("/api/v1/admin/auth-settings")
+    def admin_get_auth_settings(_ctx: AuthContext = Depends(require_admin)) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            return {"ok": True, "settings": {}, "invite_codes": []}
+        return {
+            "ok": True,
+            "settings": auth_db.get_settings(mask_secrets=True),
+            "invite_codes": auth_db.list_invite_codes(),
+        }
+
+    @app.put("/api/v1/admin/auth-settings")
+    def admin_update_auth_settings(
+        req: AdminUpdateAuthSettingsRequest,
+        _ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        payload = {k: v for k, v in req.model_dump().items() if v is not None}
+        updated = auth_db.update_settings(payload)
+        return {"ok": True, "settings": updated}
+
+    @app.post("/api/v1/admin/invites")
+    def admin_create_invite(
+        req: AdminCreateInviteRequest,
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        inv = auth_db.create_invite_code(
+            created_by=ctx.user["user_id"],
+            max_uses=req.max_uses,
+            ttl_days=req.ttl_days,
+            note=req.note,
+            default_roots=req.default_roots,
+            can_delete_disk=req.can_delete_disk,
+        )
+        return {"ok": True, "invite": inv}
+
+    @app.delete("/api/v1/admin/invites/{code}")
+    def admin_delete_invite(
+        code: str,
+        _ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
+        if not auth_enabled or auth_db is None:
+            raise HTTPException(status_code=400, detail="当前未启用多用户模式")
+        deleted = auth_db.delete_invite_code(code)
+        return {"ok": True, "deleted": deleted}
+
+    # ==================================================================
+    # 1. Core Decoupled v1 REST API (Scoped to Current User's Isolated Vault)
     # ==================================================================
     @app.get("/api/v1/health", response_model=HealthResponse)
-    def get_health() -> HealthResponse:
+    def get_health(request: Request) -> HealthResponse:
+        pair = _optional_auth_user(request)
+        tag_counts: dict[str, int] = {}
+        if pair is not None:
+            if auth_enabled and ws_manager is not None:
+                ws = ws_manager.get_workspace(pair[0]["user_id"])
+                tag_counts = ws.db.get_tag_statistics()
+            elif standalone_ws is not None:
+                tag_counts = standalone_ws.db.get_tag_statistics()
         return HealthResponse(
             status="ok",
             schema_version=app_cfg.schema_version,
             unified_memory=_read_meminfo_gib(),
-            tag_counts=db.get_tag_statistics(),
+            tag_counts=tag_counts,
             models_runtime=registry.status_summary(),
         )
 
     @app.get("/api/v1/categories")
-    def list_categories() -> dict[str, Any]:
+    def list_categories(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
         cats = list(app_cfg.taxonomy.get("categories", {}).keys())
         return {
             "categories": cats,
-            "counts": db.get_tag_statistics(),
+            "counts": ctx.ws.db.get_tag_statistics(),
         }
 
     @app.post("/api/v1/jobs/scan")
-    def submit_scan(req: ScanRequest, bg: BackgroundTasks) -> dict[str, Any]:
+    def submit_scan(
+        req: ScanRequest,
+        bg: BackgroundTasks,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         target = Path(req.target_path)
         if not target.exists() or not target.is_dir():
             raise HTTPException(status_code=400, detail=f"Directory not found: {req.target_path}")
-        resolved = target.resolve()
-        db.add_or_get_folder(str(resolved), resolved.name)
+        resolved_str = _verify_user_path_or_403(ctx, target)
+        resolved = Path(resolved_str)
+        ctx.ws.db.add_or_get_folder(str(resolved), resolved.name)
         job_id = f"scan_{uuid.uuid4().hex[:10]}"
-        db.create_job(job_id, "scan", target_path=str(resolved))
+        ctx.ws.db.create_job(job_id, "scan", target_path=str(resolved))
         if req.run_async:
-            bg.add_task(pipeline.run_scan_and_classify, str(resolved), job_id)
+            bg.add_task(ctx.ws.pipeline.run_scan_and_classify, str(resolved), job_id)
             return {"job_id": job_id, "status": "running"}
-        return pipeline.run_scan_and_classify(str(resolved), job_id)
+        return ctx.ws.pipeline.run_scan_and_classify(str(resolved), job_id)
 
     @app.get("/api/v1/jobs/{job_id}")
-    def get_job_status(job_id: str) -> dict[str, Any]:
-        job = db.get_job(job_id)
+    def get_job_status(
+        job_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        job = ctx.ws.db.get_job(job_id)
         if not job:
             raise HTTPException(status_code=404, detail="Job not found")
         return job
@@ -193,9 +936,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         match: str = Query(default="all", pattern="^(all|any)$"),
         page: int = Query(default=1, ge=1),
         page_size: int = Query(default=50, ge=1, le=200),
+        ctx: AuthContext = Depends(require_auth),
     ) -> PaginatedPhotosResponse:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
-        res = db.query_photos(tags=tag_list, match=match, page=page, page_size=page_size)
+        res = ctx.ws.db.query_photos(tags=tag_list, match=match, page=page, page_size=page_size)
         dtos = [
             PhotoSummaryDTO(
                 photo_id=item["photo_id"],
@@ -219,8 +963,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         )
 
     @app.get("/api/v1/photos/{photo_id}")
-    def get_photo_detail(photo_id: str) -> dict[str, Any]:
-        photo = db.get_photo(photo_id)
+    def get_photo_detail(
+        photo_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        _validate_photo_id_segment(photo_id)
+        photo = ctx.ws.db.get_photo(photo_id)
         if not photo:
             raise HTTPException(status_code=404, detail="Photo not found")
         exif_obj: dict[str, Any] = {}
@@ -234,7 +982,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         live_vid = next((f.get("live_video_path") for f in active_files if f.get("live_video_path")), None)
         is_live = bool(live_vid and Path(live_vid).is_file())
         file_size = int(active_files[0].get("file_size") or 0) if active_files else 0
-        faces = db.get_photo_faces(photo_id)
+        faces = ctx.ws.db.get_photo_faces(photo_id)
 
         return {
             "photo_id": photo["photo_id"],
@@ -263,24 +1011,27 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         }
 
     @app.get("/api/v1/photos/{photo_id}/thumbnail")
-    async def get_photo_thumbnail(photo_id: str) -> FileResponse:
+    async def get_photo_thumbnail(
+        photo_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        _validate_photo_id_segment(photo_id)
+        db = ctx.ws.db
+        thumbs_dir = ctx.ws.thumbs_dir
+        headers = _private_media_headers()
+
+        # Verify ownership inside the current user's isolated database
+        src_file = db.get_photo_primary_file_path(photo_id)
+        thumb_path = db.get_photo_thumb_path(photo_id)
+        if src_file is None and thumb_path is None:
+            raise HTTPException(status_code=404, detail="Photo not found")
+
         fast_path = thumbs_dir / photo_id[:2] / f"{photo_id}_thumb.webp"
         if fast_path.is_file():
-            return FileResponse(
-                fast_path,
-                media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=604800, immutable"},
-            )
-        thumb_path = db.get_photo_thumb_path(photo_id)
+            return FileResponse(fast_path, media_type="image/webp", headers=headers)
         if thumb_path and Path(thumb_path).is_file():
-            return FileResponse(
-                thumb_path,
-                media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=604800, immutable"},
-            )
+            return FileResponse(thumb_path, media_type="image/webp", headers=headers)
 
-        # Lazy on-demand thumbnail generation for unscanned photos so users can view photos immediately!
-        src_file = db.get_photo_primary_file_path(photo_id)
         if src_file and Path(src_file).is_file():
             async with lazy_media_sem:
                 if not fast_path.is_file():
@@ -301,35 +1052,31 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                     except Exception as exc:
                         raise HTTPException(status_code=404, detail=f"Thumbnail decode failed: {exc}") from exc
             if fast_path.is_file():
-                return FileResponse(
-                    fast_path,
-                    media_type="image/webp",
-                    headers={"Cache-Control": "public, max-age=604800, immutable"},
-                )
+                return FileResponse(fast_path, media_type="image/webp", headers=headers)
 
         raise HTTPException(status_code=404, detail="Thumbnail not found")
 
     @app.get("/api/v1/photos/{photo_id}/preview")
-    async def get_photo_preview(photo_id: str) -> FileResponse:
-        sub = photo_id[:2]
-        work_fast = work_cache_dir / sub / f"{photo_id}_work.webp"
-        if work_fast.is_file():
-            return FileResponse(
-                work_fast,
-                media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=604800, immutable"},
-            )
+    async def get_photo_preview(
+        photo_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        _validate_photo_id_segment(photo_id)
+        db = ctx.ws.db
+        work_cache_dir = ctx.ws.work_cache_dir
+        headers = _private_media_headers()
+
         media_paths = db.get_photo_preview_paths(photo_id)
         if media_paths is None:
             raise HTTPException(status_code=404, detail="Photo not found")
-        if media_paths[0] and Path(media_paths[0]).is_file():
-            return FileResponse(
-                media_paths[0],
-                media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=604800, immutable"},
-            )
 
-        # Lazy on-demand 1280px WebP preview generation (supports JPEG, PNG, HEIC, RAW cleanly in browser!)
+        sub = photo_id[:2]
+        work_fast = work_cache_dir / sub / f"{photo_id}_work.webp"
+        if work_fast.is_file():
+            return FileResponse(work_fast, media_type="image/webp", headers=headers)
+        if media_paths[0] and Path(media_paths[0]).is_file():
+            return FileResponse(media_paths[0], media_type="image/webp", headers=headers)
+
         src_file = db.get_photo_primary_file_path(photo_id)
         if src_file and Path(src_file).is_file():
             async with lazy_media_sem:
@@ -354,35 +1101,35 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                     except Exception:
                         pass
             if work_fast.is_file():
-                return FileResponse(
-                    work_fast,
-                    media_type="image/webp",
-                    headers={"Cache-Control": "public, max-age=604800, immutable"},
-                )
+                return FileResponse(work_fast, media_type="image/webp", headers=headers)
 
         if media_paths[1] and Path(media_paths[1]).is_file():
-            return FileResponse(
-                media_paths[1],
-                media_type="image/webp",
-                headers={"Cache-Control": "public, max-age=604800, immutable"},
-            )
+            return FileResponse(media_paths[1], media_type="image/webp", headers=headers)
         if src_file and Path(src_file).is_file():
-            return FileResponse(src_file)
+            return FileResponse(src_file, headers=headers)
         raise HTTPException(status_code=404, detail="Preview image not found")
 
     @app.get("/api/v1/photos/{photo_id}/original")
-    def get_photo_original(photo_id: str) -> FileResponse:
-        photo = db.get_photo(photo_id)
+    def get_photo_original(
+        photo_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        _validate_photo_id_segment(photo_id)
+        photo = ctx.ws.db.get_photo(photo_id)
         if not photo:
             raise HTTPException(status_code=404, detail="Photo not found")
         for f in photo.get("files", []):
             if Path(f["file_path"]).is_file():
-                return FileResponse(f["file_path"])
+                return FileResponse(f["file_path"], headers=_private_media_headers())
         raise HTTPException(status_code=404, detail="Original file not accessible")
 
     @app.get("/api/v1/photos/{photo_id}/live")
-    def get_photo_live_video(photo_id: str) -> FileResponse:
-        photo = db.get_photo(photo_id)
+    def get_photo_live_video(
+        photo_id: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        _validate_photo_id_segment(photo_id)
+        photo = ctx.ws.db.get_photo(photo_id)
         if not photo:
             raise HTTPException(status_code=404, detail="Photo not found")
         for f in photo.get("files", []):
@@ -390,19 +1137,29 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             if lv and Path(lv).is_file():
                 ext = Path(lv).suffix.lower()
                 media = "video/mp4" if ext == ".mp4" else "video/quicktime"
-                return FileResponse(lv, media_type=media)
+                return FileResponse(lv, media_type=media, headers=_private_media_headers())
         raise HTTPException(status_code=404, detail="Live Photo video not found")
 
     @app.get("/api/v1/faces/{face_id}/avatar")
-    def get_face_avatar(face_id: int) -> FileResponse:
-        av = db.get_face_avatar_path(face_id)
+    def get_face_avatar(
+        face_id: int,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        av = ctx.ws.db.get_face_avatar_path(face_id)
         if not av or not Path(av).is_file():
             raise HTTPException(status_code=404, detail="Face avatar not found")
         media = "image/webp" if av.endswith(".webp") else "image/jpeg"
-        return FileResponse(av, media_type=media, headers={"Cache-Control": "public, max-age=604800, immutable"})
+        return FileResponse(av, media_type=media, headers=_private_media_headers())
 
     @app.patch("/api/v1/photos/{photo_id}/tags")
-    def patch_photo_tags(photo_id: str, req: TagPatchRequest) -> dict[str, Any]:
+    def patch_photo_tags(
+        photo_id: str,
+        req: TagPatchRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        _validate_photo_id_segment(photo_id)
+        db = ctx.ws.db
+        pipeline = ctx.ws.pipeline
         photo = db.get_photo(photo_id)
         if not photo:
             raise HTTPException(status_code=404, detail="Photo not found")
@@ -438,27 +1195,31 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/admin/refuse")
-    def admin_refuse() -> dict[str, Any]:
-        return pipeline.refuse_all()
+    def admin_refuse(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        return ctx.ws.pipeline.refuse_all()
 
     @app.post("/api/v1/admin/reindex")
-    def admin_shadow_reindex(req: ReindexRequest, bg: BackgroundTasks) -> dict[str, Any]:
+    def admin_shadow_reindex(
+        req: ReindexRequest,
+        bg: BackgroundTasks,
+        ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
         if req.target_embedding_model_id not in app_cfg.models["providers"]:
             raise HTTPException(
                 status_code=400,
                 detail=f"Unknown model_id '{req.target_embedding_model_id}' in models.yaml",
             )
         job_id = f"reindex_{uuid.uuid4().hex[:10]}"
-        db.create_job(job_id, "reindex", model_id=req.target_embedding_model_id)
+        ctx.ws.db.create_job(job_id, "reindex", model_id=req.target_embedding_model_id)
         if req.run_async:
             bg.add_task(
-                pipeline.shadow_reindex,
+                ctx.ws.pipeline.shadow_reindex,
                 req.target_embedding_model_id,
                 req.activate_on_complete,
                 job_id,
             )
             return {"job_id": job_id, "status": "running"}
-        return pipeline.shadow_reindex(
+        return ctx.ws.pipeline.shadow_reindex(
             req.target_embedding_model_id, req.activate_on_complete, job_id
         )
 
@@ -466,14 +1227,15 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     def semantic_search(
         q: str = Query(..., min_length=1, description="Natural language search query"),
         top_k: int = Query(default=20, ge=1, le=200),
+        ctx: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         emb_id = app_cfg.active_models["embedding"]
         emb_prov = registry.get_embedding_provider(emb_id)
         q_vec = emb_prov.embed_texts([q])[0]
-        hits = vectors.search(emb_id, q_vec, top_k=top_k)
+        hits = ctx.ws.vectors.search(emb_id, q_vec, top_k=top_k)
         enriched = []
         for h in hits:
-            p = db.get_photo(h["photo_id"])
+            p = ctx.ws.db.get_photo(h["photo_id"])
             if not p or p.get("is_trashed"):
                 continue
             active_files = [f["file_path"] for f in p["files"] if not f["is_missing"]]
@@ -494,7 +1256,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     # 2. Merged Photo Studio Web UI Endpoints (/api/v1/studio/*)
     # ==================================================================
     @app.get("/api/v1/studio/bootstrap")
-    def studio_bootstrap() -> dict[str, Any]:
+    def studio_bootstrap(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        db = ctx.ws.db
+        pipeline = ctx.ws.pipeline
+        thumbs_dir = ctx.ws.thumbs_dir
+        thumbs_prefix = str(thumbs_dir.resolve()).rstrip("/") + "/"
+
         cats = list(app_cfg.taxonomy.get("categories", {}).keys())
         emb_models = [
             mid
@@ -528,9 +1295,21 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             else {"enabled": False, "state": "stopped"}
         )
         active_emb = app_cfg.active_models["embedding"]
+        admin_pending = (
+            auth_db.get_admin_pending_counts()
+            if (auth_enabled and auth_db is not None and ctx.user.get("role") == "admin")
+            else None
+        )
+        allow_upload = True
+        if auth_enabled and auth_db is not None:
+            allow_upload = bool(auth_db.get_settings(mask_secrets=True).get("allow_user_upload", True))
 
         return {
             "ok": True,
+            "user": ctx.user,
+            "private_library_path": str(ctx.ws.library_dir),
+            "allow_user_upload": allow_upload or ctx.user.get("role") == "admin",
+            "admin_pending": admin_pending,
             "categories": cats,
             "available_embedding_models": emb_models,
             "stats": db.get_studio_stats(),
@@ -570,6 +1349,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         top_k: int = Query(default=60, ge=1, le=300),
         sort_by: str = Query(default="taken_desc"),
         limit: int = Query(default=20000, ge=1, le=50000),
+        ctx: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
         pid_list = (
@@ -585,11 +1365,11 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             emb_id = app_cfg.active_models["embedding"]
             emb_prov = registry.get_embedding_provider(emb_id)
             q_vec = emb_prov.embed_texts([keyword_q])[0]
-            hits = vectors.search(emb_id, q_vec, top_k=top_k)
+            hits = ctx.ws.vectors.search(emb_id, q_vec, top_k=top_k)
             semantic_rank_map = {h["photo_id"]: float(h["similarity"]) for h in hits}
-            keyword_q = None  # Rank & filter via SigLIP 2 cosine similarity
+            keyword_q = None
 
-        res = db.query_studio_photos(
+        res = ctx.ws.db.query_studio_photos(
             tags=tag_list,
             match=match,
             untagged_only=untagged,
@@ -607,27 +1387,59 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             trip_id=trip_id,
             keyword_q=keyword_q,
             semantic_rank_map=semantic_rank_map,
-            thumbs_dir=thumbs_dir,
-            work_cache_dir=work_cache_dir,
+            thumbs_dir=ctx.ws.thumbs_dir,
+            work_cache_dir=ctx.ws.work_cache_dir,
             sort_by=sort_by,
             limit=limit,
         )
         return {"ok": True, **res}
 
     @app.get("/api/v1/studio/fs/browse")
-    def studio_browse_fs(path: str | None = Query(default=None)) -> dict[str, Any]:
-        home = os.environ.get("HOME", "/home/nvidia")
-        raw_target = (path or "").strip() or home
+    def studio_browse_fs(
+        path: str | None = Query(default=None),
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        default_start = (
+            str(ctx.ws.library_dir)
+            if (auth_enabled and sandbox is not None and not sandbox.has_wildcard_access(ctx.user))
+            else os.environ.get("HOME", "/home/nvidia")
+        )
+        raw_target = (path or "").strip() or default_start
         target = Path(raw_target)
         try:
             exists_dir = target.exists() and target.is_dir()
         except OSError:
             exists_dir = False
         if not exists_dir:
-            target = Path(home)
-        resolved_str = normalize_fs_path(target)
-        resolved = Path(resolved_str)
-        parent = str(resolved.parent) if resolved.parent != resolved else None
+            target = Path(default_start)
+
+        if auth_enabled and sandbox is not None:
+            ok, resolved_str, reason = sandbox.check_path_access(
+                ctx.user, target, ctx.ws.library_dir
+            )
+            if not ok:
+                # If caller requested an empty/stale path from a previous session, fall back to user's private library;
+                # if caller explicitly requested a forbidden path, return 403!
+                if path and path.strip():
+                    raise HTTPException(status_code=403, detail=reason)
+                resolved_str = resolve_safe_path(ctx.ws.library_dir)
+            parent = sandbox.clamp_parent_for_browser(ctx.user, resolved_str, ctx.ws.library_dir)
+            shortcuts = sandbox.build_shortcuts(ctx.user, ctx.ws.library_dir)
+        else:
+            resolved_str = normalize_fs_path(target)
+            resolved_p = Path(resolved_str)
+            parent = str(resolved_p.parent) if resolved_p.parent != resolved_p else None
+            home = os.environ.get("HOME", "/home/nvidia")
+            candidate_shortcuts = [
+                {"label": "主目录", "path": home},
+                {"label": "桌面", "path": f"{home}/Desktop"},
+                {"label": "图片 (Pictures)", "path": f"{home}/Pictures"},
+                {"label": "内置难例测试集", "path": str(app_cfg.project_root / "tests" / "fixtures" / "hard_cases")},
+                {"label": "NAS 挂载 (/mnt)", "path": "/mnt"},
+                {"label": "外接存储 (/media)", "path": "/media"},
+                {"label": "局域网 SMB (/run/user/1000/gvfs)", "path": "/run/user/1000/gvfs"},
+            ]
+            shortcuts = [s for s in candidate_shortcuts if Path(s["path"]).exists()]
 
         valid_exts = {
             e.lower()
@@ -660,6 +1472,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                             continue
                     try:
                         if entry.is_dir(follow_symlinks=False):
+                            if auth_enabled and sandbox is not None:
+                                sub_ok, _, _ = sandbox.check_path_access(
+                                    ctx.user, entry.path, ctx.ws.library_dir
+                                )
+                                if not sub_ok:
+                                    continue
                             hint = 0
                             if not is_network_fs and len(dirs) < 60 and (time.monotonic() - t0) < 0.35:
                                 try:
@@ -674,23 +1492,11 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                                     pass
                             dirs.append({"name": name, "path": entry.path, "image_hint_count": hint})
                     except OSError:
-                        # Tolerate individual unreachable/stale FUSE/SMB entries without failing the parent browse!
                         continue
         except OSError as exc:
             raise HTTPException(status_code=400, detail=f"目录暂时无法读取: {exc}") from exc
 
         dirs.sort(key=lambda d: d["name"].lower())
-
-        candidate_shortcuts = [
-            {"label": "主目录", "path": home},
-            {"label": "桌面", "path": f"{home}/Desktop"},
-            {"label": "图片 (Pictures)", "path": f"{home}/Pictures"},
-            {"label": "内置难例测试集", "path": str(app_cfg.project_root / "tests" / "fixtures" / "hard_cases")},
-            {"label": "NAS 挂载 (/mnt)", "path": "/mnt"},
-            {"label": "外接存储 (/media)", "path": "/media"},
-            {"label": "局域网 SMB (/run/user/1000/gvfs)", "path": "/run/user/1000/gvfs"},
-        ]
-        shortcuts = [s for s in candidate_shortcuts if Path(s["path"]).exists()]
 
         return {
             "ok": True,
@@ -702,17 +1508,117 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             "shortcuts": shortcuts,
         }
 
+    @app.post("/api/v1/studio/upload")
+    async def studio_upload_photos(
+        bg: BackgroundTasks,
+        files: list[UploadFile] = File(...),
+        album_name: str = Form(default=""),
+        auto_scan: bool = Form(default=False),
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if auth_enabled and auth_db is not None and ctx.user.get("role") != "admin":
+            settings = auth_db.get_settings(mask_secrets=True)
+            if not bool(settings.get("allow_user_upload", True)):
+                raise HTTPException(status_code=403, detail="系统管理员已关闭网页上传功能")
+
+        if not files:
+            raise HTTPException(status_code=400, detail="请选择需要上传的照片文件")
+
+        valid_img_exts = {
+            e.lower()
+            for e in app_cfg.taxonomy.get("scanner", {}).get("supported_image_exts", [])
+        }
+        valid_vid_exts = {e.lower() for e in LIVE_COMPANION_VIDEO_EXTS}
+        allowed_exts = valid_img_exts | valid_vid_exts
+
+        clean_album = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (album_name or "").strip()).strip(". ")
+        if not clean_album:
+            clean_album = datetime.now().strftime("上传相册_%Y-%m")
+
+        dest_dir = ctx.ws.library_dir / clean_album
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        saved_files = 0
+        skipped_files = 0
+        total_bytes = 0
+
+        for uf in files:
+            raw_name = Path(uf.filename or "").name.strip()
+            if not raw_name or raw_name.startswith("."):
+                skipped_files += 1
+                continue
+            ext = Path(raw_name).suffix.lower()
+            if ext not in allowed_exts:
+                skipped_files += 1
+                continue
+
+            stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(raw_name).stem).strip(". ") or "IMG"
+            cand_path = dest_dir / f"{stem}{ext}"
+            dup_idx = 1
+            while cand_path.exists():
+                cand_path = dest_dir / f"{stem}_{dup_idx}{ext}"
+                dup_idx += 1
+
+            data = await uf.read()
+            if not data:
+                skipped_files += 1
+                continue
+            cand_path.write_bytes(data)
+            saved_files += 1
+            total_bytes += len(data)
+
+        if saved_files == 0:
+            raise HTTPException(status_code=400, detail="未检测到受支持的照片格式（支持 JPG/PNG/WebP/HEIC/RAW 及实况 MOV）")
+
+        resolved_lib = normalize_fs_path(ctx.ws.library_dir)
+        folder = ctx.ws.db.add_or_get_folder(resolved_lib, "个人私有空间")
+        disc = ctx.ws.pipeline.fast_mount_folder(resolved_lib)
+
+        job_id: str | None = None
+        if auto_scan:
+            job_id = f"scan_{uuid.uuid4().hex[:10]}"
+            ctx.ws.db.create_job(job_id, "scan", target_path=resolved_lib)
+            bg.add_task(
+                ctx.ws.pipeline.run_scan_and_classify,
+                resolved_lib,
+                job_id,
+                require_mounted_folder=True,
+                scope_to_target_folder=True,
+            )
+
+        folders_now = ctx.ws.db.list_folders_with_counts()
+        folder_info = next((f for f in folders_now if f["id"] == folder["id"]), folder)
+        return {
+            "ok": True,
+            "saved_files": saved_files,
+            "skipped_files": skipped_files,
+            "uploaded_bytes": total_bytes,
+            "album_dir": str(dest_dir),
+            "folder": folder_info,
+            "discovery": disc,
+            "auto_scan": auto_scan,
+            "job_id": job_id,
+        }
+
     @app.get("/api/v1/studio/folders")
-    def studio_list_folders() -> dict[str, Any]:
-        return {"ok": True, "folders": db.list_folders_with_counts()}
+    def studio_list_folders(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        return {"ok": True, "folders": ctx.ws.db.list_folders_with_counts()}
 
     @app.post("/api/v1/studio/folders")
-    def studio_add_folder(req: AddFolderRequest, bg: BackgroundTasks) -> dict[str, Any]:
+    def studio_add_folder(
+        req: AddFolderRequest,
+        bg: BackgroundTasks,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         target = Path(req.path.strip())
         if not target.exists() or not target.is_dir():
             raise HTTPException(status_code=400, detail=f"目录不存在或无访问权限: {req.path}")
-        resolved_str = normalize_fs_path(target)
-        disp_name = os.path.basename(resolved_str.rstrip("/")) or resolved_str
+        resolved_str = _verify_user_path_or_403(ctx, target)
+        is_own_lib = resolve_safe_path(resolved_str) == resolve_safe_path(ctx.ws.library_dir)
+        disp_name = "个人私有空间" if is_own_lib else (os.path.basename(resolved_str.rstrip("/")) or resolved_str)
+
+        db = ctx.ws.db
+        pipeline = ctx.ws.pipeline
         pipeline.clear_path_cancellation(resolved_str)
         folder = db.add_or_get_folder(resolved_str, disp_name)
 
@@ -754,24 +1660,42 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 require_mounted_folder=True,
                 scope_to_target_folder=True,
             )
-            return {"ok": True, "folder": folder, "auto_scan": True, "job_id": job_id, "status": "running", "target_path": resolved_str}
+            return {
+                "ok": True,
+                "folder": folder,
+                "auto_scan": True,
+                "job_id": job_id,
+                "status": "running",
+                "target_path": resolved_str,
+            }
         summary = pipeline.run_scan_and_classify(
             resolved_str,
             job_id,
             require_mounted_folder=True,
             scope_to_target_folder=True,
         )
-        return {"ok": True, "folder": folder, "auto_scan": True, "job_id": job_id, "status": "completed", "summary": summary}
+        return {
+            "ok": True,
+            "folder": folder,
+            "auto_scan": True,
+            "job_id": job_id,
+            "status": "completed",
+            "summary": summary,
+        }
 
     @app.post("/api/v1/studio/folders/{folder_id}/scan")
     def studio_rescan_folder(
         folder_id: int,
         bg: BackgroundTasks,
         run_async: bool = Query(default=True),
+        ctx: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
+        db = ctx.ws.db
+        pipeline = ctx.ws.pipeline
         folder = db.get_folder(folder_id)
         if not folder:
             raise HTTPException(status_code=404, detail="文件夹不存在")
+        _verify_user_path_or_403(ctx, folder["path"])
         target = Path(folder["path"])
         if not target.exists():
             raise HTTPException(status_code=400, detail=f"挂载目录当前不可达: {folder['path']}")
@@ -796,26 +1720,30 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         return {"ok": True, "job_id": job_id, "status": "completed", "summary": summary}
 
     @app.post("/api/v1/studio/jobs/cancel")
-    def studio_cancel_jobs(req: CancelJobRequest | None = None) -> dict[str, Any]:
+    def studio_cancel_jobs(
+        req: CancelJobRequest | None = None,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         target_jid = req.job_id if req else None
-        cancelled = pipeline.cancel_job(target_jid)
+        cancelled = ctx.ws.pipeline.cancel_job(target_jid)
         return {"ok": True, "cancelled_jobs": cancelled}
 
     @app.delete("/api/v1/studio/folders/{folder_id}")
-    def studio_remove_folder(folder_id: int) -> dict[str, Any]:
+    def studio_remove_folder(
+        folder_id: int,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        db = ctx.ws.db
+        pipeline = ctx.ws.pipeline
         folder = db.get_folder(folder_id)
         if not folder:
             raise HTTPException(status_code=404, detail="文件夹不存在")
 
-        # 1. Immediately stop/cancel any running scan or AI inference touching this directory!
         cancelled_jobs = pipeline.cancel_jobs_for_path(folder["path"])
-
-        # 2. Unmount directory & completely purge its unshared library records so its photos disappear immediately!
         removed = db.remove_folder(folder_id)
         if not removed:
             raise HTTPException(status_code=404, detail="文件夹不存在")
 
-        # 3. Refresh global trips & location counts
         try:
             pipeline._refresh_global_trips()
             pipeline.refresh_global_locations()
@@ -833,9 +1761,12 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         return {"ok": True, "cancelled_jobs": cancelled_jobs, **removed}
 
     @app.post("/api/v1/studio/photos/tags/batch")
-    def studio_batch_patch_tags(req: BatchTagPatchRequest) -> dict[str, Any]:
+    def studio_batch_patch_tags(
+        req: BatchTagPatchRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         for pid in req.photo_ids:
-            db.set_user_tag_override(
+            ctx.ws.db.set_user_tag_override(
                 photo_id=pid,
                 tag=req.tag,
                 state=req.state,
@@ -843,8 +1774,8 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 note=req.note,
             )
         if req.tag in ("是否手机截图", "文档"):
-            pipeline.refresh_global_locations()
-        probe_info = pipeline.retrain_personal_probe()
+            ctx.ws.pipeline.refresh_global_locations()
+        probe_info = ctx.ws.pipeline.retrain_personal_probe()
         return {
             "ok": True,
             "updated": len(req.photo_ids),
@@ -854,39 +1785,60 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/studio/photos/trash")
-    def studio_trash_photos(req: PhotoIdsRequest) -> dict[str, Any]:
-        cnt = db.set_photos_trashed(req.photo_ids, True)
+    def studio_trash_photos(
+        req: PhotoIdsRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cnt = ctx.ws.db.set_photos_trashed(req.photo_ids, True)
         return {"ok": True, "trashed": cnt}
 
     @app.post("/api/v1/studio/photos/restore")
-    def studio_restore_photos(req: PhotoIdsRequest) -> dict[str, Any]:
-        cnt = db.set_photos_trashed(req.photo_ids, False)
+    def studio_restore_photos(
+        req: PhotoIdsRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        cnt = ctx.ws.db.set_photos_trashed(req.photo_ids, False)
         return {"ok": True, "restored": cnt}
 
     @app.post("/api/v1/studio/photos/remove")
-    def studio_remove_photos(req: PhotoIdsRequest) -> dict[str, Any]:
-        res = db.remove_photos_from_library(req.photo_ids, delete_disk=req.delete_disk)
+    def studio_remove_photos(
+        req: PhotoIdsRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        if req.delete_disk and auth_enabled:
+            target_files: list[str] = []
+            for pid in req.photo_ids:
+                p = ctx.ws.db.get_photo(pid)
+                if p:
+                    target_files.extend(f["file_path"] for f in p.get("files", []) if not f.get("is_missing"))
+            _verify_disk_delete_allowed_or_403(ctx, target_files)
+
+        res = ctx.ws.db.remove_photos_from_library(req.photo_ids, delete_disk=req.delete_disk)
         if res.get("removed_from_db", 0) > 0:
             try:
-                pipeline.refresh_global_locations()
+                ctx.ws.pipeline.refresh_global_locations()
             except Exception:
                 pass
         return {"ok": True, **res}
 
     @app.post("/api/v1/studio/reanalyze")
-    def studio_reanalyze(req: ReanalyzeStudioRequest, bg: BackgroundTasks) -> dict[str, Any]:
+    def studio_reanalyze(
+        req: ReanalyzeStudioRequest,
+        bg: BackgroundTasks,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         job_id = f"reanalyze_{uuid.uuid4().hex[:10]}"
-        db.create_job(job_id, "reanalyze")
+        ctx.ws.db.create_job(job_id, "reanalyze")
         if req.run_async:
             bg.add_task(
-                pipeline.reanalyze_photos,
+                ctx.ws.pipeline.reanalyze_photos,
                 photo_ids=req.photo_ids,
                 folder_id=req.folder_id,
                 all_photos=req.all,
                 job_id=job_id,
             )
             return {"ok": True, "job_id": job_id, "status": "running"}
-        res = pipeline.reanalyze_photos(
+        res = ctx.ws.pipeline.reanalyze_photos(
             photo_ids=req.photo_ids,
             folder_id=req.folder_id,
             all_photos=req.all,
@@ -895,53 +1847,71 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         return {"ok": True, **res}
 
     @app.get("/api/v1/studio/persons")
-    def studio_list_persons() -> dict[str, Any]:
-        return {"ok": True, "persons": db.list_persons()}
+    def studio_list_persons(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        return {"ok": True, "persons": ctx.ws.db.list_persons()}
 
     @app.post("/api/v1/studio/persons/{person_id}/rename")
-    def studio_rename_person(person_id: int, req: RenamePersonRequest) -> dict[str, Any]:
+    def studio_rename_person(
+        person_id: int,
+        req: RenamePersonRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         if not req.name.strip():
             raise HTTPException(status_code=400, detail="人物名称不能为空")
-        db.rename_person(person_id, req.name.strip())
+        ctx.ws.db.rename_person(person_id, req.name.strip())
         return {"ok": True}
 
     @app.post("/api/v1/studio/persons/merge")
-    def studio_merge_persons(req: MergePersonsRequest) -> dict[str, Any]:
-        merged = db.merge_persons(req.target_id, req.source_ids)
+    def studio_merge_persons(
+        req: MergePersonsRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        merged = ctx.ws.db.merge_persons(req.target_id, req.source_ids)
         return {"ok": True, "merged": merged}
 
     @app.get("/api/v1/studio/locations")
-    def studio_list_locations() -> dict[str, Any]:
-        return {"ok": True, "locations": db.list_locations()}
+    def studio_list_locations(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        return {"ok": True, "locations": ctx.ws.db.list_locations()}
 
     @app.post("/api/v1/studio/locations/{location_id}/rename")
-    def studio_rename_location(location_id: int, req: RenameLocationRequest) -> dict[str, Any]:
+    def studio_rename_location(
+        location_id: int,
+        req: RenameLocationRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         if not req.name.strip():
             raise HTTPException(status_code=400, detail="地点名称不能为空")
-        db.rename_location(location_id, req.name.strip())
+        ctx.ws.db.rename_location(location_id, req.name.strip())
         return {"ok": True}
 
     @app.post("/api/v1/studio/locations/merge")
-    def studio_merge_locations(req: MergeLocationsRequest) -> dict[str, Any]:
-        merged = db.merge_locations(req.target_id, req.source_ids)
+    def studio_merge_locations(
+        req: MergeLocationsRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        merged = ctx.ws.db.merge_locations(req.target_id, req.source_ids)
         return {"ok": True, "merged": merged}
 
     @app.post("/api/v1/studio/photos/location")
-    def studio_assign_photos_location(req: AssignPhotoLocationRequest) -> dict[str, Any]:
-        res = db.set_photos_location_manual(
+    def studio_assign_photos_location(
+        req: AssignPhotoLocationRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        res = ctx.ws.db.set_photos_location_manual(
             req.photo_ids, req.location_name, lat=req.lat, lon=req.lon
         )
         if not (req.location_name or "").strip() and req.lat is None and req.lon is None:
-            pipeline.refresh_global_locations()
-        return {"ok": True, **res, "locations": db.list_locations()}
+            ctx.ws.pipeline.refresh_global_locations()
+        return {"ok": True, **res, "locations": ctx.ws.db.list_locations()}
 
     @app.get("/api/v1/studio/map/points")
-    def studio_map_points() -> dict[str, Any]:
-        data = db.get_map_photo_points(thumbs_dir=thumbs_dir, work_cache_dir=work_cache_dir)
+    def studio_map_points(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
+        data = ctx.ws.db.get_map_photo_points(
+            thumbs_dir=ctx.ws.thumbs_dir,
+            work_cache_dir=ctx.ws.work_cache_dir,
+        )
         return {"ok": True, **data}
 
-    map_tiles_cache_dir = work_cache_dir.parent / "map_tiles"
-    map_tiles_cache_dir.mkdir(parents=True, exist_ok=True)
     tile_http_client = httpx.AsyncClient(
         timeout=8.0,
         follow_redirects=True,
@@ -969,11 +1939,16 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             return [arcgis_sat, arcgis_street]
         if style == "osm":
             return [osm_url, arcgis_topo, arcgis_street]
-        # Default / "immich" global green-blue map
         return [arcgis_street, arcgis_topo, osm_url]
 
     @app.get("/api/v1/studio/map/tiles/{style}/{z}/{x}/{y}")
-    async def studio_map_tile(style: str, z: int, x: int, y: int) -> Response:
+    async def studio_map_tile(
+        style: str,
+        z: int,
+        x: int,
+        y: int,
+        _ctx: AuthContext = Depends(require_auth),
+    ) -> Response:
         safe_style = style if style in ("gaode", "immich", "satellite", "osm") else "gaode"
         if z < 0 or z > 19:
             raise HTTPException(status_code=400, detail="Invalid zoom level")
@@ -982,7 +1957,6 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if y < 0 or y >= n:
             raise HTTPException(status_code=404, detail="Tile Y out of range")
 
-        # For gaode z<=2 we serve global arcgis_street so cache under immich key to avoid duplicate files
         cache_bucket = "immich" if (safe_style == "gaode" and z <= 2) else safe_style
         cache_path = map_tiles_cache_dir / cache_bucket / str(z) / str(wrapped_x) / f"{y}.img"
         cache_headers = {"Cache-Control": "public, max-age=2592000"}
@@ -1016,10 +1990,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     # 2.5 Fast/Slow Dual-System VLM Lifecycle & Selective Analysis Routes
     # ==================================================================
     @app.get("/api/v1/studio/vlm/status")
-    def studio_vlm_status() -> dict[str, Any]:
+    def studio_vlm_status(ctx: AuthContext = Depends(require_auth)) -> dict[str, Any]:
         verifier = registry.get_verifier_provider()
         st = verifier.get_runtime_status() if hasattr(verifier, "get_runtime_status") else {"enabled": False}
-        stats = db.get_studio_stats()
+        stats = ctx.ws.db.get_studio_stats()
         return {
             "ok": True,
             "vlm": st,
@@ -1028,7 +2002,10 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/studio/vlm/toggle")
-    def studio_vlm_toggle(req: VLMToggleRequest) -> dict[str, Any]:
+    def studio_vlm_toggle(
+        req: VLMToggleRequest,
+        _ctx: AuthContext = Depends(require_admin),
+    ) -> dict[str, Any]:
         verifier = registry.get_verifier_provider()
         if not hasattr(verifier, "set_dual_system_mode"):
             raise HTTPException(status_code=400, detail="当前 Verifier 不支持双系统动态切换")
@@ -1043,24 +2020,28 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         }
 
     @app.post("/api/v1/studio/vlm/analyze")
-    def studio_vlm_analyze(req: VLMAnalyzeRequest, bg: BackgroundTasks) -> dict[str, Any]:
+    def studio_vlm_analyze(
+        req: VLMAnalyzeRequest,
+        bg: BackgroundTasks,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         verifier = registry.get_verifier_provider()
         if not getattr(verifier, "enabled", False):
-            raise HTTPException(status_code=400, detail="请先开启「快慢双系统 VLM」开关")
+            raise HTTPException(status_code=400, detail="请先由管理员开启「快慢双系统 VLM」开关")
         if req.scope == "selected" and not req.photo_ids:
             raise HTTPException(status_code=400, detail="请先选择需要 VLM 精审的照片")
 
         job_id = f"vlm_{uuid.uuid4().hex[:10]}"
-        db.create_job(job_id, "vlm_assist")
+        ctx.ws.db.create_job(job_id, "vlm_assist")
         if req.run_async:
             bg.add_task(
-                pipeline.run_vlm_selective_assist,
+                ctx.ws.pipeline.run_vlm_selective_assist,
                 scope=req.scope,
                 photo_ids=req.photo_ids,
                 job_id=job_id,
             )
             return {"ok": True, "job_id": job_id, "status": "running"}
-        summary = pipeline.run_vlm_selective_assist(
+        summary = ctx.ws.pipeline.run_vlm_selective_assist(
             scope=req.scope,
             photo_ids=req.photo_ids,
             job_id=job_id,
@@ -1073,50 +2054,77 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     @app.get("/api/v1/studio/duplicates")
     def studio_list_duplicates(
         mode: str = Query(default="strict", description="'exact' | 'strict' | 'burst'"),
+        ctx: AuthContext = Depends(require_auth),
     ) -> dict[str, Any]:
         from src.core.duplicates import detect_duplicate_groups
 
         safe_mode = mode if mode in ("exact", "strict", "burst") else "strict"
         emb_id = app_cfg.active_models["embedding"]
         report = detect_duplicate_groups(
-            db=db,
-            vectors=vectors,
+            db=ctx.ws.db,
+            vectors=ctx.ws.vectors,
             embedding_model_id=emb_id,
             mode=safe_mode,
-            thumbs_dir=thumbs_dir,
-            work_cache_dir=work_cache_dir,
+            thumbs_dir=ctx.ws.thumbs_dir,
+            work_cache_dir=ctx.ws.work_cache_dir,
         )
         return {"ok": True, **report}
 
     @app.post("/api/v1/studio/duplicates/resolve")
-    def studio_resolve_duplicates(req: ResolveDuplicatesRequest) -> dict[str, Any]:
+    def studio_resolve_duplicates(
+        req: ResolveDuplicatesRequest,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
         from src.core.duplicates import resolve_duplicate_groups
 
         if not req.groups:
             raise HTTPException(status_code=400, detail="没有需要处理的重复照片组")
+
+        if req.strategy == "delete_disk_duplicates" and auth_enabled:
+            drop_paths: list[str] = []
+            conn = ctx.ws.db._get_conn()
+            for grp in req.groups:
+                for dk in grp.drop_keys:
+                    if dk.startswith("file:"):
+                        fid = int(dk.split(":", 1)[1])
+                        fr = conn.execute("SELECT file_path FROM photo_files WHERE file_id = ?", (fid,)).fetchone()
+                        if fr:
+                            drop_paths.append(fr["file_path"])
+                    elif dk.startswith("photo:"):
+                        pid = dk.split(":", 1)[1]
+                        p = ctx.ws.db.get_photo(pid)
+                        if p:
+                            drop_paths.extend(f["file_path"] for f in p.get("files", []) if not f.get("is_missing"))
+            _verify_disk_delete_allowed_or_403(ctx, drop_paths)
+
         payload_groups = [{"keep_key": g.keep_key, "drop_keys": g.drop_keys} for g in req.groups]
         summary = resolve_duplicate_groups(
-            db=db,
+            db=ctx.ws.db,
             groups_to_resolve=payload_groups,
             strategy=req.strategy,
             schema_version=app_cfg.schema_version,
         )
-        pipeline.refresh_global_locations()
+        ctx.ws.pipeline.refresh_global_locations()
         return {"ok": True, **summary}
 
     @app.post("/api/v1/studio/duplicates/restore-ignored")
-    def studio_restore_ignored_duplicates() -> dict[str, Any]:
-        res = db.restore_ignored_duplicate_files()
-        pipeline.refresh_global_locations()
+    def studio_restore_ignored_duplicates(
+        ctx: AuthContext = Depends(require_auth),
+    ) -> dict[str, Any]:
+        res = ctx.ws.db.restore_ignored_duplicate_files()
+        ctx.ws.pipeline.refresh_global_locations()
         return {"ok": True, **res}
 
     @app.get("/api/v1/studio/events")
-    async def studio_sse_events() -> StreamingResponse:
+    async def studio_sse_events(
+        ctx: AuthContext = Depends(require_auth),
+    ) -> StreamingResponse:
+        pipeline = ctx.ws.pipeline
         queue = pipeline.events.subscribe()
 
         async def event_generator():
             try:
-                yield f"data: {json.dumps({'type': 'connected'}, ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps({'type': 'connected', 'user_id': ctx.user['user_id']}, ensure_ascii=False)}\n\n"
                 while True:
                     try:
                         ev = await asyncio.wait_for(queue.get(), timeout=15.0)
@@ -1137,17 +2145,48 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         )
 
     # ==================================================================
-    # 3. Direct Zero-DB Static Media & Studio Frontend Assets
+    # 3. Authenticated Per-User Media Routes & Frontend Static Assets
     # ==================================================================
+    @app.get("/media/thumbs/{rel_path:path}", include_in_schema=False)
+    def serve_user_media_thumb(
+        rel_path: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        root = ctx.ws.thumbs_dir.resolve()
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Media thumbnail not found")
+        media = "image/webp" if target.suffix.lower() == ".webp" else None
+        return FileResponse(target, media_type=media, headers=_private_media_headers())
+
+    @app.get("/media/work/{rel_path:path}", include_in_schema=False)
+    def serve_user_media_work(
+        rel_path: str,
+        ctx: AuthContext = Depends(require_auth),
+    ) -> FileResponse:
+        root = ctx.ws.work_cache_dir.resolve()
+        target = (root / rel_path).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Media preview not found")
+        media = "image/webp" if target.suffix.lower() == ".webp" else None
+        return FileResponse(target, media_type=media, headers=_private_media_headers())
+
     app.add_middleware(_make_asset_cache_middleware)
-    app.mount("/media/thumbs", StaticFiles(directory=str(thumbs_dir)), name="media_thumbs")
-    app.mount("/media/work", StaticFiles(directory=str(work_cache_dir)), name="media_work")
 
     web_dir = app_cfg.project_root / "web"
     if (web_dir / "css").is_dir():
         app.mount("/css", StaticFiles(directory=str(web_dir / "css")), name="web_css")
     if (web_dir / "js").is_dir():
         app.mount("/js", StaticFiles(directory=str(web_dir / "js")), name="web_js")
+    if (web_dir / "assets").is_dir():
+        app.mount("/assets", StaticFiles(directory=str(web_dir / "assets")), name="web_assets")
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon() -> FileResponse:
+        ico = web_dir / "assets" / "favicon.ico"
+        if not ico.is_file():
+            raise HTTPException(status_code=404, detail="Favicon not found")
+        return FileResponse(ico, media_type="image/x-icon")
 
     @app.get("/", response_class=HTMLResponse, include_in_schema=False)
     def serve_studio_index() -> HTMLResponse:

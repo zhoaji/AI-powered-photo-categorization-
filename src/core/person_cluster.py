@@ -36,9 +36,9 @@ class SFaceIdentityExtractor:
     strictly for faces that have ALREADY passed SCRFD Gate 1 + SigLIP 2 Contrastive Gate 2.
     """
 
-    def __init__(self, models_dir: Path, thumbs_dir: Path) -> None:
+    def __init__(self, models_dir: Path, thumbs_dir: Path | None = None) -> None:
         self.models_dir = models_dir
-        self.avatars_dir = thumbs_dir / "avatars"
+        self.avatars_dir = (thumbs_dir / "avatars") if thumbs_dir is not None else (models_dir.parent / "thumbs" / "avatars")
         self.onnx_path = models_dir / "sface" / "face_recognition_sface_2021dec.onnx"
         self._lock = threading.Lock()
         self._cv2_rec: Any = None
@@ -146,6 +146,8 @@ class SFaceIdentityExtractor:
         photo_id: str,
         work_img: Image.Image,
         verified_candidates: list[dict[str, Any]],
+        *,
+        avatars_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
         """
         Given Gate-2-verified real human face candidates on work_img,
@@ -153,6 +155,8 @@ class SFaceIdentityExtractor:
         """
         if not verified_candidates or not self._ensure_loaded():
             return []
+
+        target_avatars_dir = avatars_dir or self.avatars_dir
 
         rgb = np.asarray(work_img.convert("RGB"))
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
@@ -183,7 +187,7 @@ class SFaceIdentityExtractor:
             if ax2 - ax1 < 16 or ay2 - ay1 < 16:
                 continue
 
-            avatar_sub = self.avatars_dir / photo_id[:2]
+            avatar_sub = target_avatars_dir / photo_id[:2]
             avatar_sub.mkdir(parents=True, exist_ok=True)
             avatar_file = avatar_sub / f"face_{photo_id}_{idx}.webp"
             if not avatar_file.exists():
