@@ -13,10 +13,20 @@ export PYTHONWARNINGS="ignore::UserWarning,ignore::FutureWarning,ignore"
 export TRANSFORMERS_VERBOSITY="error"
 export TRANSFORMERS_NO_ADVISORY_WARNINGS="1"
 export ORT_LOG_SEVERITY_LEVEL="3"
+# 限制底层 OpenBLAS/OMP/Rust(LanceDB Tokio/Rayon) 内部隐式线程池扩张，配合 Python 侧核心亲和度保留系统响应核心
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-2}"
+export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-2}"
+export TOKIO_WORKER_THREADS="${TOKIO_WORKER_THREADS:-2}"
+export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-2}"
 
 if [[ ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
   echo "[ERROR] 未找到虚拟环境 .venv，请先创建虚拟环境并安装依赖。"
   exit 1
+fi
+
+if [[ ! -f "$PROJECT_DIR/src/native/liborin_hw_accel.so" && -x "$PROJECT_DIR/scripts/build_hw_accel.sh" ]]; then
+  echo "[INFO] 正在编译 Jetson Orin 专用硬件加速库 (双核 NVJPG + VIC + CUDA)..."
+  "$PROJECT_DIR/scripts/build_hw_accel.sh"
 fi
 
 # 首次运行若尚未准备模型权重，则自动拉取并预编译 TensorRT FP16 引擎与提示词向量缓存

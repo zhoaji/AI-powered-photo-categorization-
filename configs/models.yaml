@@ -15,6 +15,15 @@ runtime:
   thumb_max_edge: 384
   webp_quality: 82
   nas_drop_abort_ratio: 0.50     # 若增量扫描发现文件数骤降 >50%，触发掉线熔断保护
+  hardware_accel:
+    enabled: true                  # 启用 Jetson Orin 专用硬件解码/缩放/CUDA裁剪加速与多线程流水线
+    nvjpg_vic_enabled: true        # 启用双核 NVJPG 硬件 JPEG/RAW内嵌预览解码 + VIC 硬件缩放与 EXIF 旋转
+    cuda_preprocess_enabled: true  # 启用 GPU CUDA 抗锯齿多区域裁剪、缩放与归一化显存直通
+    reserved_system_cores: 3       # 为操作系统内核、SMB挂载、桌面与 Web 服务强制保留 3 个 CPU 核心，防止系统无响应
+    max_decode_workers: 4          # 多线程并行解码/哈希/EXIF 工作线程数 (绑定非保留核心)
+    cache_write_workers: 2         # 异步后台 WebP 缓存落盘线程数 (共享非保留核并发配额)
+    inflight_queue_size: 10        # 解码生产端至 GPU 推理端的最大在途缓冲张数 (限制统一内存峰值)
+    worker_nice_increment: 5       # 适度降低后台批处理线程优先级，保障交互响应绝对流畅
 
 auth:
   enabled: true                  # 开启多用户登录鉴权、账号申请与每用户物理级数据隔离

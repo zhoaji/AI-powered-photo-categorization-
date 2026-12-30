@@ -76,6 +76,8 @@
     lightboxOpen: false,
     lightboxIndex: -1,
     lightboxZoom: 1,
+    lightboxPanX: 0,
+    lightboxPanY: 0,
     inspectorOpen: true,
 
     // Folder browser state
@@ -158,6 +160,7 @@
     batchAddTagSelect: $("#batch-add-tag-select"),
     batchRejectTagSelect: $("#batch-reject-tag-select"),
     lightbox: $("#lightbox"),
+    lbStage: $("#lightbox-stage"),
     lbFilename: $("#lb-filename"),
     lbFormatBadge: $("#lb-format-badge"),
     lbLiveBtn: $("#lb-live-btn"),
@@ -382,7 +385,7 @@
       state.persons = data.persons || [];
       state.facets = data.facets;
       state.health = data.health;
-      state.activeJob = data.latest_job;
+      state.activeJob = mergeMonotonicJobState(data.latest_job);
       state.vlm = data.vlm || null;
       state.personalProbe = data.personal_probe || null;
       window.StudioAuth?.syncBootstrap(data);
@@ -398,6 +401,24 @@
     }
   }
 
+  function mergeMonotonicJobState(incoming) {
+    if (!incoming) return null;
+    const prev = state.activeJob;
+    if (prev && prev.job_id && prev.job_id === incoming.job_id && incoming.status === "running") {
+      const mergedTotal = Math.max(Number(prev.total_items || 0), Number(incoming.total_items || 0));
+      let mergedCur = Math.max(Number(prev.processed_items || 0), Number(incoming.processed_items || 0));
+      if (mergedTotal > 0) mergedCur = Math.min(mergedTotal, mergedCur);
+      return {
+        ...prev,
+        ...incoming,
+        job_type: prev.job_type === "discover" ? "discover" : (incoming.job_type || prev.job_type || "scan"),
+        processed_items: mergedCur,
+        total_items: mergedTotal,
+      };
+    }
+    return incoming;
+  }
+
   function ensureJobPollingIfRunning() {
     if (state.activeJob && state.activeJob.status === "running") {
       if (!jobPollTimer) {
@@ -405,7 +426,7 @@
         jobPollTimer = setInterval(async () => {
           try {
             const job = await api(`/api/v1/jobs/${jid}`);
-            state.activeJob = job;
+            state.activeJob = mergeMonotonicJobState(job);
             renderEngineAndJobStatus();
             if (job.status !== "running") {
               clearInterval(jobPollTimer);
@@ -898,45 +919,65 @@
   function renderEngineAndJobStatus() {
     const rt = state.health?.models_runtime || {};
     const mem = state.health?.unified_memory || {};
+    const hw = state.health?.hardware_accel || {};
+    const cpuInfo = hw.cpu_threads || {};
     const activeEmb = rt.active_models?.embedding || "siglip2_base_fp16";
     const memShort =
       mem.MemAvailable && mem.MemTotal ? `${mem.MemAvailable} / ${mem.MemTotal} GiB` : "就绪";
 
+    const hwParts = [];
+    if (hw.nvjpg_vic_active) hwParts.push(`NVJPG×${hw.nvjpg_engines || 2}+VIC`);
+    if (hw.cuda_preprocess_active) hwParts.push("CUDA裁剪");
+    const hwTag = hwParts.length ? hwParts.join("+") : "多核SIMD";
+    const threadTag = cpuInfo.total_cores
+      ? `${cpuInfo.decode_workers || 1}线程并发 · 保留${cpuInfo.reserved_system_cores || 0}核`
+      : "";
+
     const metricModelEl = $("#metric-active-model");
     const metricMemEl = $("#metric-memory");
+    const metricHwEl = $("#metric-hw-accel");
     if (metricModelEl) metricModelEl.textContent = activeEmb;
     if (metricMemEl) metricMemEl.textContent = memShort;
+    if (metricHwEl) metricHwEl.textContent = threadTag ? `${hwTag} (${threadTag})` : hwTag;
 
     const cancelJobBtn = $("#btn-cancel-active-job");
     const job = state.activeJob;
     if (job && job.status === "running") {
       cancelJobBtn?.classList.remove("hidden");
       el.modelDot.className = "status-dot loading";
-      const tot = job.total_items || 0;
-      const cur = job.processed_items || 0;
+      const tot = Number(job.total_items || 0);
+      const rawCur = Number(job.processed_items || 0);
       const isDiscover = job.job_type === "discover" || String(job.job_id || "").startsWith("discover_");
       if (isDiscover) {
-        el.modelStatusText.textContent = cur > 0 ? `载入目录 ${cur} 张…` : "载入目录中…";
-        el.queueStatusText.textContent = "可随时点击右侧停止";
+        el.modelStatusText.textContent = "载入目录中…";
+        el.queueStatusText.textContent = rawCur > 0 ? `已载入 ${rawCur} 张` : "正在读取照片列表";
+        el.aiProgressTrack.classList.remove("hidden");
+        el.aiProgressFill.style.width = "24%";
+      } else if (tot > 0) {
+        const cur = Math.min(tot, Math.max(0, rawCur));
+        const pct = Math.min(100, Math.round((cur / tot) * 100));
+        el.modelStatusText.textContent = `总进度 ${pct}%`;
+        el.queueStatusText.textContent = `已完成 ${cur} / ${tot} 张`;
+        el.aiProgressTrack.classList.remove("hidden");
+        el.aiProgressFill.style.width = `${Math.max(4, pct)}%`;
       } else {
-        el.modelStatusText.textContent = tot > 0 ? `处理中 ${cur}/${tot}` : "扫描中…";
-        el.queueStatusText.textContent = activeEmb;
+        el.modelStatusText.textContent = "总进度 0%";
+        el.queueStatusText.textContent = "正在统计照片总数…";
+        el.aiProgressTrack.classList.remove("hidden");
+        el.aiProgressFill.style.width = "6%";
       }
-      el.aiProgressTrack.classList.remove("hidden");
-      const pct = tot > 0 ? Math.min(100, Math.round((cur / tot) * 100)) : 28;
-      el.aiProgressFill.style.width = `${Math.max(8, pct)}%`;
     } else {
       cancelJobBtn?.classList.add("hidden");
       el.modelDot.className = "status-dot ready";
-      el.modelStatusText.textContent = "GPU 就绪";
+      el.modelStatusText.textContent = "就绪";
       const totalIndexed = state.stats?.indexed_count || 0;
       const unscannedCnt = state.stats?.unscanned_count || 0;
       el.queueStatusText.textContent =
         unscannedCnt > 0
-          ? `待扫描 ${unscannedCnt} 张 · 余量 ${mem.MemAvailable || "—"}G`
+          ? `待处理 ${unscannedCnt} 张`
           : totalIndexed > 0
-            ? `${totalIndexed} 张 · 余量 ${mem.MemAvailable || "—"}G`
-            : `余量 ${mem.MemAvailable || "—"}G`;
+            ? `已整理 ${totalIndexed} 张`
+            : "暂无待处理照片";
       el.aiProgressTrack.classList.add("hidden");
     }
   }
@@ -2406,8 +2447,7 @@
     clearActiveHoverVideo();
     state.lightboxOpen = true;
     state.lightboxIndex = index;
-    state.lightboxZoom = 1;
-    applyLightboxZoom();
+    resetLightboxTransform();
     stopLightboxLiveVideo();
 
     const p = state.photos[index];
@@ -2493,9 +2533,77 @@
     el.lbLiveBtn.classList.remove("playing");
   }
 
+  const LB_MIN_ZOOM = 0.5;
+  const LB_MAX_ZOOM = 6;
+  let lbWheelIdleTimer = 0;
+
+  function getActiveLightboxMediaEl() {
+    return !el.lbLiveVideo.classList.contains("hidden") ? el.lbLiveVideo : el.lbImage;
+  }
+
+  function clampLightboxPan() {
+    const z = state.lightboxZoom;
+    if (z <= 1.001) {
+      state.lightboxPanX = 0;
+      state.lightboxPanY = 0;
+      return;
+    }
+    const stageW = el.lbStage?.clientWidth || window.innerWidth * 0.72;
+    const stageH = el.lbStage?.clientHeight || window.innerHeight * 0.82;
+    const mediaEl = getActiveLightboxMediaEl();
+    const baseW = mediaEl?.offsetWidth || stageW * 0.8;
+    const baseH = mediaEl?.offsetHeight || stageH * 0.8;
+
+    // Allow panning edge-to-edge across the entire zoomed photo (including narrow portrait / wide panorama photos)
+    const maxPanX = Math.max((baseW * z - stageW) / 2 + 40, (baseW * (z - 1)) / 2);
+    const maxPanY = Math.max((baseH * z - stageH) / 2 + 40, (baseH * (z - 1)) / 2);
+
+    state.lightboxPanX = Math.max(-maxPanX, Math.min(maxPanX, state.lightboxPanX));
+    state.lightboxPanY = Math.max(-maxPanY, Math.min(maxPanY, state.lightboxPanY));
+  }
+
+  function resetLightboxTransform() {
+    state.lightboxZoom = 1;
+    state.lightboxPanX = 0;
+    state.lightboxPanY = 0;
+    el.lbStage?.classList.remove("is-panning");
+    applyLightboxZoom();
+  }
+
+  function zoomLightboxAt(targetZoom, anchorClientX = null, anchorClientY = null) {
+    const oldZ = state.lightboxZoom;
+    const newZ = Math.min(LB_MAX_ZOOM, Math.max(LB_MIN_ZOOM, +targetZoom.toFixed(3)));
+    if (Math.abs(newZ - oldZ) < 0.001) return;
+
+    if (newZ <= 1.001) {
+      state.lightboxZoom = newZ;
+      state.lightboxPanX = 0;
+      state.lightboxPanY = 0;
+    } else if (anchorClientX !== null && anchorClientY !== null && el.lbStage) {
+      const rect = el.lbStage.getBoundingClientRect();
+      const ox = anchorClientX - (rect.left + rect.width / 2);
+      const oy = anchorClientY - (rect.top + rect.height / 2);
+      const ratio = newZ / oldZ;
+      state.lightboxPanX = ox - (ox - state.lightboxPanX) * ratio;
+      state.lightboxPanY = oy - (oy - state.lightboxPanY) * ratio;
+      state.lightboxZoom = newZ;
+    } else {
+      const ratio = newZ / oldZ;
+      state.lightboxPanX *= ratio;
+      state.lightboxPanY *= ratio;
+      state.lightboxZoom = newZ;
+    }
+
+    clampLightboxPan();
+    applyLightboxZoom();
+  }
+
   function applyLightboxZoom() {
-    el.lbMediaWrap.style.transform = `scale(${state.lightboxZoom})`;
+    const px = Math.round(state.lightboxPanX * 10) / 10;
+    const py = Math.round(state.lightboxPanY * 10) / 10;
+    el.lbMediaWrap.style.transform = `translate3d(${px}px, ${py}px, 0) scale(${state.lightboxZoom})`;
     el.lbZoomText.textContent = `${Math.round(state.lightboxZoom * 100)}%`;
+    el.lbStage?.classList.toggle("is-zoomed", state.lightboxZoom > 1.001);
   }
 
   async function patchSinglePhotoTag(photoId, tag, targetState, noteText) {
@@ -2956,15 +3064,16 @@
       try {
         const msg = JSON.parse(ev.data);
         if (msg.type === "job_progress") {
-          state.activeJob = {
+          const isDisc = String(msg.stage || "").startsWith("discover") || String(msg.job_id || "").startsWith("discover_");
+          state.activeJob = mergeMonotonicJobState({
             ...(state.activeJob || {}),
             job_id: msg.job_id,
-            job_type: msg.stage || state.activeJob?.job_type || "scan",
+            job_type: isDisc ? "discover" : "scan",
             target_path: msg.target_path || state.activeJob?.target_path || "",
             status: "running",
             processed_items: msg.processed || 0,
             total_items: msg.total || 0,
-          };
+          });
           renderEngineAndJobStatus();
           renderSidebar();
         } else if (msg.type === "scan_pass1_done" || msg.type === "folder_mounted") {
@@ -4013,34 +4122,103 @@
     el.lbLiveBtn.addEventListener("click", toggleLightboxLiveVideo);
 
     $("#lb-zoom-in").addEventListener("click", () => {
-      state.lightboxZoom = Math.min(4, +(state.lightboxZoom + 0.25).toFixed(2));
-      applyLightboxZoom();
+      el.lbStage?.classList.remove("is-panning");
+      zoomLightboxAt(state.lightboxZoom + 0.35);
     });
     $("#lb-zoom-out").addEventListener("click", () => {
-      state.lightboxZoom = Math.max(0.5, +(state.lightboxZoom - 0.25).toFixed(2));
-      applyLightboxZoom();
+      el.lbStage?.classList.remove("is-panning");
+      zoomLightboxAt(state.lightboxZoom - 0.35);
     });
     $("#lb-zoom-reset").addEventListener("click", () => {
-      state.lightboxZoom = 1;
-      applyLightboxZoom();
+      resetLightboxTransform();
     });
 
-    $("#lightbox-stage").addEventListener(
+    // 滚轮围绕鼠标光标位置无极缩放
+    el.lbStage.addEventListener(
       "wheel",
       (e) => {
         e.preventDefault();
-        const delta = e.deltaY < 0 ? 0.15 : -0.15;
-        state.lightboxZoom = Math.min(4, Math.max(0.5, +(state.lightboxZoom + delta).toFixed(2)));
-        applyLightboxZoom();
+        el.lbStage.classList.add("is-panning");
+        clearTimeout(lbWheelIdleTimer);
+        lbWheelIdleTimer = setTimeout(() => {
+          if (!lbDragActive) el.lbStage.classList.remove("is-panning");
+        }, 120);
+        const factor = e.deltaY < 0 ? 1.16 : 1 / 1.16;
+        zoomLightboxAt(state.lightboxZoom * factor, e.clientX, e.clientY);
       },
       { passive: false }
     );
+
+    // 双击照片：未放大时在点击位置直接放大至 225%，已放大时双击一键复位 100%
+    el.lbStage.addEventListener("dblclick", (e) => {
+      if (e.target.closest(".lb-nav")) return;
+      e.preventDefault();
+      el.lbStage.classList.remove("is-panning");
+      if (state.lightboxZoom > 1.02) {
+        resetLightboxTransform();
+      } else {
+        zoomLightboxAt(2.25, e.clientX, e.clientY);
+      }
+    });
+
+    // 放大后鼠标左键 / 触屏自由拖拽平移查看任意细节
+    let lbDragActive = false;
+    let lbDragPointerId = -1;
+    let lbLastX = 0;
+    let lbLastY = 0;
+
+    el.lbStage.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || state.lightboxZoom <= 1.001) return;
+      if (e.target.closest(".lb-nav")) return;
+      e.preventDefault();
+      lbDragActive = true;
+      lbDragPointerId = e.pointerId;
+      lbLastX = e.clientX;
+      lbLastY = e.clientY;
+      el.lbStage.classList.add("is-panning");
+      try {
+        el.lbStage.setPointerCapture(e.pointerId);
+      } catch (_) {}
+    });
+
+    el.lbStage.addEventListener("pointermove", (e) => {
+      if (!lbDragActive || e.pointerId !== lbDragPointerId) return;
+      const dx = e.clientX - lbLastX;
+      const dy = e.clientY - lbLastY;
+      lbLastX = e.clientX;
+      lbLastY = e.clientY;
+      state.lightboxPanX += dx;
+      state.lightboxPanY += dy;
+      clampLightboxPan();
+      applyLightboxZoom();
+    });
+
+    const endLightboxDrag = (e) => {
+      if (!lbDragActive) return;
+      if (e && e.pointerId !== undefined && e.pointerId !== lbDragPointerId) return;
+      lbDragActive = false;
+      try {
+        if (lbDragPointerId >= 0) el.lbStage.releasePointerCapture(lbDragPointerId);
+      } catch (_) {}
+      lbDragPointerId = -1;
+      el.lbStage.classList.remove("is-panning");
+    };
+
+    el.lbStage.addEventListener("pointerup", endLightboxDrag);
+    el.lbStage.addEventListener("pointercancel", endLightboxDrag);
+    el.lbStage.addEventListener("lostpointercapture", () => {
+      lbDragActive = false;
+      lbDragPointerId = -1;
+      el.lbStage.classList.remove("is-panning");
+    });
 
     $("#lb-toggle-info").addEventListener("click", (e) => {
       state.inspectorOpen = !state.inspectorOpen;
       el.lbInspector.classList.toggle("hidden", !state.inspectorOpen);
       el.lightbox.classList.toggle("no-inspector", !state.inspectorOpen);
       e.currentTarget.classList.toggle("active", state.inspectorOpen);
+      clampLightboxPan();
+      applyLightboxZoom();
     });
 
     el.lbAddTagSelect.addEventListener("change", async () => {

@@ -75,6 +75,7 @@ from src.auth.security import LoginRateLimiter, send_smtp_otp_email
 from src.auth.workspace import UserWorkspace, UserWorkspaceManager
 from src.core.config import AppConfig, load_config
 from src.core.db import PhotoDatabase
+from src.core.hw_accel import get_hw_accel_status, wait_for_cached_file
 from src.core.scanner import (
     EXTRA_IGNORED_DIRS,
     LIVE_COMPANION_VIDEO_EXTS,
@@ -891,6 +892,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             unified_memory=_read_meminfo_gib(),
             tag_counts=tag_counts,
             models_runtime=registry.status_summary(),
+            hardware_accel=get_hw_accel_status(app_cfg.runtime),
         )
 
     @app.get("/api/v1/categories")
@@ -1027,10 +1029,13 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail="Photo not found")
 
         fast_path = thumbs_dir / photo_id[:2] / f"{photo_id}_thumb.webp"
+        wait_for_cached_file(fast_path)
         if fast_path.is_file():
             return FileResponse(fast_path, media_type="image/webp", headers=headers)
-        if thumb_path and Path(thumb_path).is_file():
-            return FileResponse(thumb_path, media_type="image/webp", headers=headers)
+        if thumb_path:
+            wait_for_cached_file(thumb_path)
+            if Path(thumb_path).is_file():
+                return FileResponse(thumb_path, media_type="image/webp", headers=headers)
 
         if src_file and Path(src_file).is_file():
             async with lazy_media_sem:
@@ -1072,10 +1077,13 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
         sub = photo_id[:2]
         work_fast = work_cache_dir / sub / f"{photo_id}_work.webp"
+        wait_for_cached_file(work_fast)
         if work_fast.is_file():
             return FileResponse(work_fast, media_type="image/webp", headers=headers)
-        if media_paths[0] and Path(media_paths[0]).is_file():
-            return FileResponse(media_paths[0], media_type="image/webp", headers=headers)
+        if media_paths[0]:
+            wait_for_cached_file(media_paths[0])
+            if Path(media_paths[0]).is_file():
+                return FileResponse(media_paths[0], media_type="image/webp", headers=headers)
 
         src_file = db.get_photo_primary_file_path(photo_id)
         if src_file and Path(src_file).is_file():
@@ -1323,6 +1331,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "schema_version": app_cfg.schema_version,
                 "unified_memory": _read_meminfo_gib(),
                 "models_runtime": registry.status_summary(),
+                "hardware_accel": get_hw_accel_status(app_cfg.runtime),
             },
             "latest_job": db.get_latest_job(),
         }

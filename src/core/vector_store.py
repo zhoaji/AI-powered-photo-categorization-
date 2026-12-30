@@ -1,11 +1,13 @@
-"""Versioned vector storage layer backed by LanceDB (isolated per model_id)."""
+"""Versioned vector storage layer backed by LanceDB with O(1) memory index & batched disk commits."""
 
 from __future__ import annotations
 
-import re
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+import re
+import threading
+from typing import Any, Iterator
 
 import numpy as np
 
@@ -16,7 +18,11 @@ def _sanitize_table_name(model_id: str) -> str:
 
 
 class VectorStore:
-    """Stores L2-normalized image embeddings per model_id, enabling shadow re-indexing & A/B swap."""
+    """
+    Stores L2-normalized image embeddings per model_id, enabling shadow re-indexing & A/B swap.
+    Maintains a thread-safe write-through in-memory index and optional batch write coalescing
+    so scan pipelines don't create 2 fragmented Lance commits per photo across all CPU cores.
+    """
 
     def __init__(self, lancedb_dir: str | Path) -> None:
         import lancedb
@@ -24,6 +30,10 @@ class VectorStore:
         self.lancedb_dir = Path(lancedb_dir)
         self.lancedb_dir.mkdir(parents=True, exist_ok=True)
         self.db = lancedb.connect(str(self.lancedb_dir))
+        self._lock = threading.RLock()
+        self._mem_cache: dict[str, dict[str, np.ndarray]] = {}
+        self._pending_upserts: dict[str, dict[str, np.ndarray]] = {}
+        self._batch_depth = 0
 
     def _table_names(self) -> set[str]:
         if hasattr(self.db, "list_tables"):
@@ -32,12 +42,27 @@ class VectorStore:
             return set(tables)
         return set(self.db.table_names())
 
-    def upsert_embeddings(
-        self, model_id: str, items: list[tuple[str, np.ndarray]]
-    ) -> None:
-        """Batch upsert (photo_id, vector) pairs for a specific model_id."""
-        if not items:
+    def _ensure_model_cache(self, model_id: str) -> dict[str, np.ndarray]:
+        with self._lock:
+            cached = self._mem_cache.get(model_id)
+            if cached is not None:
+                return cached
+            table_name = _sanitize_table_name(model_id)
+            loaded: dict[str, np.ndarray] = {}
+            if table_name in self._table_names():
+                tbl = self.db.open_table(table_name)
+                for r in tbl.to_arrow().to_pylist():
+                    loaded[str(r["photo_id"])] = np.asarray(r["vector"], dtype=np.float32)
+            self._mem_cache[model_id] = loaded
+            return loaded
+
+    def _flush_model_locked(self, model_id: str) -> None:
+        pending = self._pending_upserts.get(model_id)
+        if not pending:
             return
+        items = list(pending.items())
+        pending.clear()
+
         table_name = _sanitize_table_name(model_id)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         records = [
@@ -50,64 +75,104 @@ class VectorStore:
             for pid, vec in items
         ]
 
-        if table_name not in self._table_names():
+        existing_tables = self._table_names()
+        if table_name not in existing_tables:
             self.db.create_table(table_name, data=records)
             return
 
         tbl = self.db.open_table(table_name)
+        # Only run tbl.delete for photo_ids that already existed on disk before this batch
+        cache = self._mem_cache.get(model_id)
         pids = [pid for pid, _ in items]
-        escaped = ", ".join(f"'{p}'" for p in pids)
-        tbl.delete(f"photo_id IN ({escaped})")
+        for start in range(0, len(pids), 200):
+            chunk_pids = pids[start : start + 200]
+            escaped = ", ".join(f"'{p}'" for p in chunk_pids)
+            tbl.delete(f"photo_id IN ({escaped})")
         tbl.add(records)
+        if cache is not None:
+            for pid, vec in items:
+                cache[pid] = np.asarray(vec, dtype=np.float32)
+
+    def flush(self) -> None:
+        """Flush all coalesced embedding writes to LanceDB in one clean batch per model_id."""
+        with self._lock:
+            for mid in list(self._pending_upserts.keys()):
+                self._flush_model_locked(mid)
+
+    @contextmanager
+    def batch_writes(self) -> Iterator[None]:
+        """Coalesce single-photo upsert_embeddings calls into bulk LanceDB commits."""
+        with self._lock:
+            self._batch_depth += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._batch_depth = max(0, self._batch_depth - 1)
+                if self._batch_depth == 0:
+                    self.flush()
+
+    def upsert_embeddings(
+        self, model_id: str, items: list[tuple[str, np.ndarray]]
+    ) -> None:
+        """Batch upsert (photo_id, vector) pairs for a specific model_id."""
+        if not items:
+            return
+        with self._lock:
+            cache = self._ensure_model_cache(model_id)
+            pend = self._pending_upserts.setdefault(model_id, {})
+            for pid, vec in items:
+                arr = np.asarray(vec, dtype=np.float32)
+                cache[pid] = arr
+                pend[pid] = arr
+
+            if self._batch_depth == 0 or len(pend) >= 64:
+                self._flush_model_locked(model_id)
 
     def get_embedding(self, model_id: str, photo_id: str) -> np.ndarray | None:
-        table_name = _sanitize_table_name(model_id)
-        if table_name not in self._table_names():
-            return None
-        tbl = self.db.open_table(table_name)
-        rows = tbl.search().where(f"photo_id = '{photo_id}'", prefilter=True).limit(1).to_list()
-        if not rows:
-            return None
-        return np.asarray(rows[0]["vector"], dtype=np.float32)
+        with self._lock:
+            cache = self._ensure_model_cache(model_id)
+            vec = cache.get(photo_id)
+            return vec.copy() if vec is not None else None
 
     def get_all_embeddings(self, model_id: str) -> dict[str, np.ndarray]:
-        table_name = _sanitize_table_name(model_id)
-        if table_name not in self._table_names():
-            return {}
-        tbl = self.db.open_table(table_name)
-        rows = tbl.to_arrow().to_pylist()
-        return {
-            r["photo_id"]: np.asarray(r["vector"], dtype=np.float32)
-            for r in rows
-        }
+        with self._lock:
+            cache = self._ensure_model_cache(model_id)
+            return dict(cache)
 
     def search(
         self, model_id: str, query_vec: np.ndarray, top_k: int = 30
     ) -> list[dict[str, Any]]:
-        """Semantic search by cosine similarity against stored normalized embeddings."""
-        table_name = _sanitize_table_name(model_id)
-        if table_name not in self._table_names():
-            return []
-        tbl = self.db.open_table(table_name)
+        """Fast cosine similarity search against normalized embeddings (flushes pending writes if needed)."""
+        with self._lock:
+            self._flush_model_locked(model_id)
+            cache = self._ensure_model_cache(model_id)
+            if not cache:
+                return []
+            pids = list(cache.keys())
+            mat = np.stack([cache[p] for p in pids], axis=0)
+
         q = np.asarray(query_vec, dtype=np.float32)
-        q = q / (np.linalg.norm(q) + 1e-8)
-        rows = tbl.search(q.tolist()).metric("cosine").limit(top_k).to_list()
-        results = []
-        for r in rows:
-            # LanceDB cosine distance = 1 - cosine_similarity
-            dist = float(r.get("_distance", 1.0))
-            results.append(
-                {
-                    "photo_id": r["photo_id"],
-                    "similarity": round(1.0 - dist, 4),
-                    "model_id": model_id,
-                }
-            )
-        return results
+        q_norm = float(np.linalg.norm(q))
+        if q_norm > 1e-8:
+            q = q / q_norm
+        m_norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        mat_normed = mat / np.maximum(m_norms, 1e-8)
+        sims = mat_normed @ q
+        k = min(int(top_k), len(pids))
+        if k <= 0:
+            return []
+        top_idx = np.argsort(sims)[::-1][:k]
+        return [
+            {
+                "photo_id": pids[int(i)],
+                "similarity": round(float(sims[int(i)]), 4),
+                "model_id": model_id,
+            }
+            for i in top_idx
+        ]
 
     def count(self, model_id: str) -> int:
-        table_name = _sanitize_table_name(model_id)
-        if table_name not in self._table_names():
-            return 0
-        tbl = self.db.open_table(table_name)
-        return int(tbl.count_rows())
+        with self._lock:
+            cache = self._ensure_model_cache(model_id)
+            return len(cache)

@@ -190,6 +190,99 @@ class SigLIP2Provider(EmbeddingProvider):
         first = next(iter(outputs.values()))
         return first.mean(axis=1)
 
+    def embed_rgb_crops(
+        self,
+        rgb_hwc: np.ndarray,
+        crops_xyxy: list[tuple[int, int, int, int]],
+        *,
+        use_cuda_preprocess: bool = True,
+    ) -> list[EmbeddingOutput]:
+        """
+        Zero-CPU-crop/resize GPU batched embedding extractor:
+        Slices, antialias-resizes to (H, H), and normalizes all regions of `rgb_hwc`
+        directly on Orin GPU from the single staged RGB image into TensorRT's FP16 input buffer.
+        """
+        if not crops_xyxy:
+            return []
+        rgb = np.ascontiguousarray(rgb_hwc, dtype=np.uint8)
+        sess = self._get_vision_session()
+        inp_name = sess.input_names[0]
+        h = self.input_size
+
+        if use_cuda_preprocess and sess.is_tensorrt:
+            from src.core.hw_accel import get_native_accel
+            from src.providers.trt_runner import get_shared_cuda
+
+            cuda = get_shared_cuda()
+            native = get_native_accel()
+            if cuda.stage_rgb_for_preprocess(rgb):
+                m_tup = (
+                    float(self.image_mean.flat[0]),
+                    float(self.image_mean.flat[1]),
+                    float(self.image_mean.flat[2]),
+                )
+                inv_s = (
+                    1.0 / float(self.image_std.flat[0]),
+                    1.0 / float(self.image_std.flat[1]),
+                    1.0 / float(self.image_std.flat[2]),
+                )
+                results: list[EmbeddingOutput] = []
+                all_ok = True
+                for start in range(0, len(crops_xyxy), self.batch_size):
+                    chunk_boxes = crops_xyxy[start : start + self.batch_size]
+                    b_cnt = len(chunk_boxes)
+                    crops_arr = np.array(
+                        [[float(x1), float(y1), float(x2), float(y2)] for (x1, y1, x2, y2) in chunk_boxes],
+                        dtype=np.float32,
+                    )
+                    rects_arr = np.tile(np.array([[0, 0, h, h]], dtype=np.int32), (b_cnt, 1))
+                    outs = sess.run_device_populated(
+                        inp_name,
+                        (b_cnt, 3, h, h),
+                        lambda d_ptr, is_fp16, stream_h, ca=crops_arr, ra=rects_arr: native.cuda_crop_resize_norm_to_device(
+                            crops_xyxy=ca,
+                            dst_rects_xywh=ra,
+                            dst_w=h,
+                            dst_h=h,
+                            pad_u8=0,
+                            swap_rb=False,
+                            inv_scale=1.0 / 255.0,
+                            mean=m_tup,
+                            inv_std=inv_s,
+                            dst_device_ptr=d_ptr,
+                            out_is_fp16=is_fp16,
+                            stream_handle=stream_h,
+                        ),
+                    )
+                    if outs is None:
+                        all_ok = False
+                        break
+                    pooled = self._select_pooled_embedding(outs, self.embedding_dim)
+                    normed = _l2_normalize(pooled.astype(np.float32))
+                    for vec in normed:
+                        results.append(
+                            EmbeddingOutput(
+                                model_id=self.model_id,
+                                dim=int(vec.shape[0]),
+                                vector=vec,
+                                logit_scale=self.logit_scale,
+                                logit_bias=self.logit_bias,
+                            )
+                        )
+                if all_ok and len(results) == len(crops_xyxy):
+                    return results
+
+        # Automatic CPU fallback (e.g. ONNXRuntime CPU backend)
+        img_h, img_w = rgb.shape[:2]
+        pil_crops: list[Image.Image] = []
+        for x1, y1, x2, y2 in crops_xyxy:
+            cx1 = max(0, min(img_w - 1, int(x1)))
+            cy1 = max(0, min(img_h - 1, int(y1)))
+            cx2 = max(cx1 + 1, min(img_w, int(x2)))
+            cy2 = max(cy1 + 1, min(img_h, int(y2)))
+            pil_crops.append(Image.fromarray(rgb[cy1:cy2, cx1:cx2]))
+        return self.embed_images(pil_crops)
+
     def embed_images(self, images: list[Image.Image]) -> list[EmbeddingOutput]:
         if not images:
             return []

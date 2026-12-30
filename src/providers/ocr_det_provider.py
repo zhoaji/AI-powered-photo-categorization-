@@ -51,26 +51,82 @@ class PPOCRDetProvider(TextDetProvider):
         return self._session
 
     def detect_layout(self, image: Image.Image) -> TextLayoutSignal:
+        rgb = np.asarray(image.convert("RGB") if image.mode != "RGB" else image, dtype=np.uint8)
+        return self.detect_layout_rgb(rgb)
+
+    def detect_layout_rgb(
+        self,
+        rgb: np.ndarray,
+        *,
+        crop_xyxy: tuple[int, int, int, int] | None = None,
+        use_cuda_preprocess: bool = True,
+    ) -> TextLayoutSignal:
         sess = self._get_session()
-        rgb = np.asarray(image.convert("RGB"))
-        img_h, img_w = rgb.shape[:2]
+        rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
+        full_h, full_w = rgb.shape[:2]
+        if crop_xyxy is not None:
+            cx1 = max(0, min(full_w - 1, int(crop_xyxy[0])))
+            cy1 = max(0, min(full_h - 1, int(crop_xyxy[1])))
+            cx2 = max(cx1 + 1, min(full_w, int(crop_xyxy[2])))
+            cy2 = max(cy1 + 1, min(full_h, int(crop_xyxy[3])))
+        else:
+            cx1, cy1, cx2, cy2 = 0, 0, full_w, full_h
+
+        img_w = cx2 - cx1
+        img_h = cy2 - cy1
         s = self.input_size
 
-        # Aspect-preserving letterbox into (s, s) padded with white/neutral value
+        # Aspect-preserving letterbox into (s, s) padded with neutral 127 value
         scale = min(float(s) / max(1, img_w), float(s) / max(1, img_h))
         new_w = max(1, int(round(img_w * scale)))
         new_h = max(1, int(round(img_h * scale)))
-        resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        canvas = np.full((s, s, 3), 127, dtype=np.uint8)
-        canvas[:new_h, :new_w, :] = resized
-
-        # PaddleOCR DBNet input is BGR normalized by ImageNet mean/std
-        bgr = canvas[:, :, ::-1].astype(np.float32) / 255.0
-        blob = np.transpose(bgr, (2, 0, 1))[None, ...]
-        blob = (blob - self.mean) / self.std
 
         inp_name = sess.input_names[0]
-        outs = sess.run({inp_name: np.ascontiguousarray(blob, dtype=np.float32)})
+        outs: dict[str, np.ndarray] | None = None
+
+        if use_cuda_preprocess and sess.is_tensorrt:
+            from src.core.hw_accel import get_native_accel
+            from src.providers.trt_runner import get_shared_cuda
+
+            cuda = get_shared_cuda()
+            native = get_native_accel()
+            if cuda.stage_rgb_for_preprocess(rgb):
+                crops = np.array([[float(cx1), float(cy1), float(cx2), float(cy2)]], dtype=np.float32)
+                rects = np.array([[0, 0, new_w, new_h]], dtype=np.int32)
+                m_tup = (float(self.mean.flat[0]), float(self.mean.flat[1]), float(self.mean.flat[2]))
+                inv_s = (
+                    1.0 / float(self.std.flat[0]),
+                    1.0 / float(self.std.flat[1]),
+                    1.0 / float(self.std.flat[2]),
+                )
+                outs = sess.run_device_populated(
+                    inp_name,
+                    (1, 3, s, s),
+                    lambda d_ptr, is_fp16, stream_h: native.cuda_crop_resize_norm_to_device(
+                        crops_xyxy=crops,
+                        dst_rects_xywh=rects,
+                        dst_w=s,
+                        dst_h=s,
+                        pad_u8=127,
+                        swap_rb=True,
+                        inv_scale=1.0 / 255.0,
+                        mean=m_tup,
+                        inv_std=inv_s,
+                        dst_device_ptr=d_ptr,
+                        out_is_fp16=is_fp16,
+                        stream_handle=stream_h,
+                    ),
+                )
+
+        if outs is None:
+            sub_rgb = rgb[cy1:cy2, cx1:cx2]
+            resized = cv2.resize(sub_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+            canvas = np.full((s, s, 3), 127, dtype=np.uint8)
+            canvas[:new_h, :new_w, :] = resized
+            bgr = canvas[:, :, ::-1].astype(np.float32) / 255.0
+            blob = np.transpose(bgr, (2, 0, 1))[None, ...]
+            blob = (blob - self.mean) / self.std
+            outs = sess.run({inp_name: np.ascontiguousarray(blob, dtype=np.float32)})
         prob_map = next(iter(outs.values()))[0, 0, :new_h, :new_w]
 
         mask = (prob_map > self.bin_thresh).astype(np.uint8) * 255

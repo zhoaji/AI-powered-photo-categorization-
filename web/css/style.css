@@ -202,9 +202,18 @@ select option {
 }
 
 .ui-svg-icon {
-  display: inline-block;
-  vertical-align: middle;
+  display: block;
   flex-shrink: 0;
+  shape-rendering: geometricPrecision;
+}
+
+.brand-pinwheel-svg {
+  display: block;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border-radius: 9px;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
 }
 
 /* Tabular numerals prevent layout jitter on live counts & sizes (HIG typography.md) */
@@ -803,11 +812,11 @@ select option {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  background: var(--accent);
-  color: #fff;
+  background: var(--field-bg);
+  color: var(--accent-text);
   border: none;
-  border-radius: 999px;
-  padding: 3px 10px;
+  border-radius: 7px;
+  padding: 3px 9px;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
@@ -815,7 +824,7 @@ select option {
 }
 
 .add-folder-pill:hover {
-  background: var(--accent-hover);
+  background: var(--glass-hover);
 }
 
 .add-folder-pill:active {
@@ -898,24 +907,24 @@ select option {
   min-height: 26px;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  padding: 2.5px 9px;
-  border-radius: 999px;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 7px;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   border: none;
-  color: #fff;
+  color: #ffffff;
   transition: filter 0.14s ease, transform 0.1s ease;
 }
 
 .folder-scan-pill {
-  background: var(--accent);
+  background: var(--accent-fill);
 }
 
 .folder-stop-pill,
 .capsule-stop-btn {
-  background: var(--danger);
+  background: var(--red-fill);
 }
 
 .capsule-stop-btn {
@@ -924,9 +933,9 @@ select option {
   align-items: center;
   gap: 4px;
   padding: 3px 10px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: none;
-  color: #fff;
+  color: #ffffff;
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
@@ -979,10 +988,10 @@ select option {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  background: var(--glass-elevated);
-  border: 1px solid var(--hairline);
-  padding: 5px 12px;
-  border-radius: 999px;
+  background: var(--field-bg);
+  border: none;
+  padding: 5px 11px;
+  border-radius: 8px;
   cursor: pointer;
   font-size: 11.5px;
   font-weight: 600;
@@ -1563,9 +1572,9 @@ select option {
   min-height: 32px;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 5px 13px;
-  border-radius: 999px;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--hairline);
   background: var(--glass-elevated);
   color: var(--text-primary);
@@ -1585,14 +1594,15 @@ select option {
 
 .compact-ghost {
   min-height: 28px;
-  padding: 3.5px 11px;
+  padding: 3.5px 10px;
+  border-radius: 8px;
   font-size: 11.5px;
 }
 
 .danger-ghost:hover {
-  background: var(--danger);
+  background: var(--red-fill);
   border-color: transparent;
-  color: #fff;
+  color: #ffffff;
 }
 
 /* ==================== 60fps Virtual Flat 2D Photo Grid ==================== */
@@ -1951,18 +1961,21 @@ select option {
   display: inline-flex;
 }
 
-/* ==================== Floating Liquid Glass Selection Dock ==================== */
+/* ==================== Floating Liquid Glass Selection Dock (integer pixel centered — zero 0.5px SVG blur) ==================== */
 .selection-dock {
   position: absolute;
   bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin: 0 auto;
+  width: fit-content;
   background: var(--glass-surface-strong);
-  -webkit-backdrop-filter: blur(20px) saturate(180%);
-  backdrop-filter: blur(20px) saturate(180%);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
   box-shadow: var(--overlay-shadow);
-  border-radius: 18px;
-  padding: 8px 14px;
+  border-radius: 16px;
+  padding: 8px 12px;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -1980,12 +1993,12 @@ select option {
 }
 
 .dock-badge {
-  background: var(--accent);
-  color: #fff;
+  background: var(--accent-fill);
+  color: #ffffff;
   font-weight: 600;
   font-size: 12px;
-  padding: 4px 11px;
-  border-radius: 999px;
+  padding: 4px 10px;
+  border-radius: 8px;
 }
 
 .dock-size {
@@ -2002,9 +2015,9 @@ select option {
 
 .dock-select,
 .dock-btn {
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 999px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 9px;
   border: 1px solid var(--hairline);
   background: var(--glass-elevated);
   font-size: 12px;
@@ -2027,17 +2040,17 @@ select option {
 }
 
 .dock-danger {
-  color: #ff6961;
+  color: var(--danger);
 }
 
 [data-theme="light"] .dock-danger {
-  color: #d70015;
+  color: var(--red-fill);
 }
 
 .dock-danger:hover {
-  background: var(--danger);
+  background: var(--red-fill);
   border-color: transparent;
-  color: #fff;
+  color: #ffffff;
 }
 
 .dock-restore {
@@ -2053,7 +2066,7 @@ select option {
   cursor: pointer;
   font-size: 12px;
   padding: 4px 9px;
-  border-radius: 999px;
+  border-radius: 8px;
   white-space: nowrap;
 }
 
@@ -2062,16 +2075,18 @@ select option {
   color: var(--text-primary);
 }
 
-/* ==================== Color-Neutral Lightbox & Liquid Glass Inspector ==================== */
+/* ==================== Apple Photos Theater Lightbox & Liquid Glass Inspector ==================== */
 .lightbox {
   position: fixed;
   inset: 0;
   z-index: 100;
-  background: rgba(8, 10, 16, 0.96);
+  background: rgba(10, 10, 12, 0.94);
+  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(18px);
   display: flex;
-  padding: 14px;
-  gap: 14px;
-  color: #f5f5f7;
+  padding: 12px;
+  gap: 12px;
+  color: #ffffff;
 }
 
 .lightbox-main {
@@ -2079,18 +2094,25 @@ select option {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
 }
 
+/* Floating Liquid Glass Lightbox Toolbar (toolbars.md › Item groupings) */
 .lightbox-topbar {
-  height: 52px;
-  padding: 0 16px;
+  height: 50px;
+  padding: 0 14px;
   border-radius: var(--radius-bar);
-  background: rgba(24, 30, 44, 0.88);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(32, 32, 36, 0.78);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 8px 24px -8px rgba(0, 0, 0, 0.55);
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 12px;
   flex-shrink: 0;
 }
 
@@ -2105,6 +2127,7 @@ select option {
   font-weight: 600;
   font-size: 13.5px;
   letter-spacing: -0.01em;
+  color: #ffffff;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2113,10 +2136,12 @@ select option {
 .lb-badge {
   font-size: 10.5px;
   font-weight: 600;
-  padding: 2px 8px;
-  border-radius: 999px;
-  background: rgba(255, 255, 255, 0.12);
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(120, 120, 128, 0.32);
+  border: none;
+  color: rgba(235, 235, 245, 0.88);
+  letter-spacing: 0.02em;
 }
 
 .lb-live-btn {
@@ -2124,65 +2149,108 @@ select option {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 11px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 214, 10, 0.55);
-  background: rgba(255, 159, 10, 0.22);
+  padding: 3px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 214, 10, 0.42);
+  background: rgba(255, 159, 10, 0.18);
   color: #ffd60a;
   font-size: 11.5px;
-  font-weight: 700;
+  font-weight: 600;
   cursor: pointer;
+  transition: background-color 0.14s ease, transform 0.12s ease;
+}
+
+.lb-live-btn:hover {
+  background: rgba(255, 159, 10, 0.28);
 }
 
 .lb-live-btn.playing {
   background: #ff9f0a;
   border-color: transparent;
-  color: #fff;
+  color: #ffffff;
 }
 
 .lb-toolbar {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
+}
+
+.lb-tool-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 10px;
+  background: rgba(118, 118, 128, 0.22);
+}
+
+.lb-tool-divider {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.12);
+  margin: 0 2px;
 }
 
 .lb-zoom-text {
   font-size: 11.5px;
   font-weight: 600;
-  color: rgba(235, 235, 245, 0.8);
+  color: rgba(235, 235, 245, 0.88);
   min-width: 44px;
   text-align: center;
+  user-select: none;
 }
 
 .lb-icon-btn {
-  height: 34px;
-  min-width: 34px;
-  padding: 0 10px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
+  height: 32px;
+  min-width: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
   cursor: pointer;
   font-size: 12px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.14s ease, transform 0.1s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
 }
 
-.lb-icon-btn:hover,
+.lb-toolbar > .lb-icon-btn {
+  height: 34px;
+  min-width: 34px;
+  border-radius: 9px;
+  background: rgba(118, 118, 128, 0.22);
+}
+
+.lb-text-btn {
+  padding: 0 10px;
+}
+
+.lb-icon-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
 .lb-icon-btn.active {
-  background: rgba(255, 255, 255, 0.22);
+  background: rgba(10, 132, 255, 0.28);
+  color: #5cb8ff;
 }
 
 .lb-icon-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.96);
 }
 
 .lb-trash-btn:hover {
-  background: #ff453a;
-  border-color: transparent;
+  background: #d83b31;
+  color: #ffffff;
+}
+
+.lb-close-btn:hover {
+  background: rgba(255, 255, 255, 0.24);
 }
 
 .lightbox-stage {
@@ -2192,134 +2260,194 @@ select option {
   align-items: center;
   justify-content: center;
   overflow: hidden;
+  touch-action: none;
+  user-select: none;
+}
+
+.lightbox-stage #lb-image {
+  cursor: zoom-in;
+}
+
+.lightbox-stage.is-zoomed,
+.lightbox-stage.is-zoomed #lb-image,
+.lightbox-stage.is-zoomed #lb-live-video {
+  cursor: grab;
+}
+
+.lightbox-stage.is-panning,
+.lightbox-stage.is-panning #lb-image,
+.lightbox-stage.is-panning #lb-live-video {
+  cursor: grabbing !important;
 }
 
 .lb-media-wrap {
-  max-width: 92%;
-  max-height: 90%;
+  max-width: 94%;
+  max-height: 92%;
   display: flex;
   align-items: center;
   justify-content: center;
-  transition: transform 0.1s ease-out;
+  will-change: transform;
+  transform-origin: 50% 50%;
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1);
 }
 
-/* Pure Flat 2D Lightbox Photo / Video */
+.lightbox-stage.is-panning .lb-media-wrap {
+  transition: none !important;
+}
+
+/* Pure Flat 2D Lightbox Photo / Video — zero 3D shadow or perspective */
 #lb-image,
 #lb-live-video {
   max-width: 88vw;
-  max-height: 82vh;
+  max-height: 84vh;
   object-fit: contain;
-  border-radius: 6px;
+  border-radius: 4px;
 }
 
 .lightbox:not(.no-inspector) #lb-image,
 .lightbox:not(.no-inspector) #lb-live-video {
-  max-width: calc(100vw - 410px);
+  max-width: calc(100vw - 404px);
 }
 
+/* Clear Liquid Glass Navigation Arrows over Media (liquid-glass.md › Clear variant) */
 .lb-nav {
   position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
+  top: calc(50% - 22px);
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(24, 30, 44, 0.80);
-  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(28, 28, 32, 0.62);
+  -webkit-backdrop-filter: blur(12px) saturate(160%);
+  backdrop-filter: blur(12px) saturate(160%);
+  color: #ffffff;
   cursor: pointer;
   z-index: 5;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-  transition: background-color 0.14s ease, transform 0.1s ease;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    0 4px 16px rgba(0, 0, 0, 0.36);
+  transition: background-color 0.14s ease, transform 0.12s ease;
 }
 
 .lb-nav:hover {
-  background: rgba(255, 255, 255, 0.24);
+  background: rgba(58, 58, 64, 0.82);
 }
 
 .lb-nav:active {
-  transform: translateY(-50%) scale(0.95);
+  transform: scale(0.95);
 }
 
 .lb-prev { left: 16px; }
 .lb-next { right: 16px; }
 
-/* Right Inspector Sheet (always dark in Lightbox for media deference) */
+/* macOS Photos Info Inspector Sheet (⌘I — neutral graphite Liquid Glass, zero navy tint) */
 .lightbox-inspector {
-  width: 336px;
+  width: 344px;
   flex-shrink: 0;
   border-radius: var(--radius-panel);
-  background: rgba(22, 28, 42, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(28, 28, 32, 0.82);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.14),
+    0 16px 40px -12px rgba(0, 0, 0, 0.65);
   padding: 14px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 11px;
-  color: #f5f5f7;
+  gap: 12px;
+  color: #ffffff;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.22) transparent;
 }
 
+/* Canonical Apple SegmentedControl inside Inspector (apple-style.css .segmented) */
 .inspector-tabs {
   display: flex;
-  background: rgba(0, 0, 0, 0.28);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 999px;
-  padding: 3px;
+  background: rgba(118, 118, 128, 0.26);
+  border: none;
+  border-radius: 9px;
+  padding: 2px;
   gap: 2px;
 }
 
 .inspector-tabs .seg-tab {
   flex: 1;
+  min-height: 28px;
   text-align: center;
-  color: rgba(235, 235, 245, 0.7);
+  border-radius: 7px;
+  color: rgba(235, 235, 245, 0.72);
+  font-weight: 500;
 }
 
 .inspector-tabs .seg-tab.active {
-  background: rgba(255, 255, 255, 0.18);
-  color: #fff;
+  background: #636366;
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18), 0 3px 8px rgba(0, 0, 0, 0.10);
 }
 
 .insp-tab-pane {
   display: none;
   flex-direction: column;
-  gap: 11px;
+  gap: 10px;
 }
 
 .insp-tab-pane.active {
   display: flex;
 }
 
+/* Grouped Apple systemGray6 Inspector Cells */
 .inspector-section {
-  background: rgba(255, 255, 255, 0.055);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: var(--radius-card);
-  padding: 12px;
+  background: rgba(44, 44, 46, 0.62);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 12px;
+  padding: 12px 13px;
 }
 
 .inspector-section h4 {
   font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  color: rgba(235, 235, 245, 0.65);
-  margin-bottom: 8px;
+  color: rgba(235, 235, 245, 0.60);
+  margin-bottom: 9px;
+}
+
+.lightbox-inspector .compact-select {
+  background: rgba(118, 118, 128, 0.26);
+  color: #ffffff;
+  border-radius: 9px;
+  height: 34px;
+}
+
+.lightbox-inspector .compact-select:hover {
+  background: rgba(118, 118, 128, 0.36);
+}
+
+.lightbox-inspector .compact-select option {
+  background: #1c1c1e;
+  color: #ffffff;
 }
 
 .inspector-block {
-  margin-top: 9px;
+  margin-top: 10px;
+  padding-top: 9px;
+  border-top: 1px solid rgba(84, 84, 88, 0.45);
 }
 
 .insp-label {
   display: block;
   font-size: 11px;
   color: var(--text-muted);
-  margin-bottom: 5px;
+  margin-bottom: 6px;
 }
 
 .lightbox-inspector .insp-label {
-  color: rgba(235, 235, 245, 0.68);
+  color: rgba(235, 235, 245, 0.62);
 }
 
 .insp-tags {
@@ -2328,57 +2456,72 @@ select option {
   gap: 6px;
 }
 
+/* Quiet Apple Token Chips (liquid-glass.md › Color budget: monochrome surface + accent symbol) */
 .insp-tag-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 12px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(10, 132, 255, 0.24);
-  border: 1px solid rgba(100, 210, 255, 0.42);
-  color: #f0f9ff;
+  padding: 4px 6px 4px 10px;
+  border-radius: 8px;
+  background: rgba(120, 120, 128, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: #ffffff;
+}
+
+.insp-tag-pill .ui-svg-icon {
+  color: #5cb8ff;
 }
 
 .insp-tag-pill.user-locked {
-  background: rgba(48, 209, 88, 0.22);
-  border-color: rgba(105, 219, 124, 0.45);
-  color: #dcfce7;
+  background: rgba(48, 209, 88, 0.16);
+  border-color: rgba(48, 209, 88, 0.34);
+  color: #ffffff;
+}
+
+.insp-tag-pill.user-locked .ui-svg-icon {
+  color: #30d158;
 }
 
 .insp-tag-pill .tag-click {
   cursor: pointer;
-  font-weight: 600;
+  font-weight: 500;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .insp-tag-pill .tag-click:hover {
-  text-decoration: underline;
+  color: #5cb8ff;
 }
 
 .insp-tag-pill .tag-conf {
-  font-size: 10px;
-  opacity: 0.85;
+  font-size: 10.5px;
+  color: rgba(235, 235, 245, 0.62);
+  font-variant-numeric: tabular-nums;
 }
 
 .insp-tag-pill .tag-reject-btn {
   border: none;
-  background: rgba(255, 69, 58, 0.28);
-  color: #fee2e2;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.10);
+  color: rgba(235, 235, 245, 0.78);
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.insp-tag-pill .tag-reject-btn .ui-svg-icon {
+  color: inherit;
 }
 
 .insp-tag-pill .tag-reject-btn:hover {
-  background: #ff453a;
-  color: #fff;
+  background: #d83b31;
+  color: #ffffff;
 }
 
 .insp-rejected-pill {
@@ -2386,37 +2529,41 @@ select option {
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  padding: 3.5px 9px;
-  border-radius: 999px;
-  background: rgba(255, 69, 58, 0.16);
-  border: 1px dashed rgba(252, 165, 165, 0.48);
-  color: #fecaca;
+  padding: 4px 9px;
+  border-radius: 8px;
+  background: rgba(255, 69, 58, 0.12);
+  border: 1px solid rgba(255, 69, 58, 0.28);
+  color: rgba(255, 214, 214, 0.92);
 }
 
 .insp-rejected-pill button {
   border: none;
   background: transparent;
-  color: #64d2ff;
+  color: #5cb8ff;
   font-weight: 600;
   font-size: 11px;
   cursor: pointer;
-  padding: 2px 4px;
+  padding: 1px 4px;
+}
+
+.insp-rejected-pill button:hover {
+  text-decoration: underline;
 }
 
 .insp-location-card {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 9px 11px;
-  border-radius: var(--radius-control);
-  background: rgba(10, 132, 255, 0.16);
-  border: 1px solid rgba(100, 210, 255, 0.36);
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: rgba(120, 120, 128, 0.22);
+  border: 1px solid rgba(255, 255, 255, 0.09);
 }
 
 .insp-location-card.user-locked {
-  background: rgba(48, 209, 88, 0.18);
-  border-color: rgba(105, 219, 124, 0.44);
+  background: rgba(48, 209, 88, 0.14);
+  border-color: rgba(48, 209, 88, 0.30);
 }
 
 .insp-location-jump {
@@ -2426,40 +2573,45 @@ select option {
 }
 
 .insp-location-jump:hover .insp-location-name {
-  text-decoration: underline;
+  color: #5cb8ff;
 }
 
 .insp-location-name {
   font-size: 13px;
   font-weight: 600;
-  color: #f0f9ff;
+  color: #ffffff;
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
+}
+
+.insp-location-name .ui-svg-icon {
+  color: #3f9eff;
 }
 
 .insp-location-meta {
-  font-size: 10.5px;
-  color: rgba(235, 235, 245, 0.72);
-  margin-top: 2px;
+  font-size: 11px;
+  color: rgba(235, 235, 245, 0.62);
+  margin-top: 3px;
+  font-variant-numeric: tabular-nums;
 }
 
 .insp-location-btn {
   min-height: 28px;
-  border: 1px solid rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.12);
-  color: #fff;
-  border-radius: 999px;
+  border: none;
+  background: rgba(120, 120, 128, 0.32);
+  color: #ffffff;
+  border-radius: 8px;
   padding: 4px 11px;
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  transition: background-color 0.14s ease;
 }
 
 .insp-location-btn:hover {
-  background: #0a84ff;
-  border-color: transparent;
+  background: #0974df;
 }
 
 .insp-persons {
@@ -2475,15 +2627,17 @@ select option {
   gap: 7px;
   padding: 3px 11px 3px 4px;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.10);
-  border: 1px solid rgba(255, 255, 255, 0.20);
+  background: rgba(120, 120, 128, 0.24);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  color: #ffffff;
   cursor: pointer;
   font-size: 12px;
-  font-weight: 600;
+  font-weight: 500;
+  transition: background-color 0.14s ease;
 }
 
 .insp-person-chip:hover {
-  background: rgba(255, 255, 255, 0.20);
+  background: rgba(120, 120, 128, 0.38);
 }
 
 .insp-person-chip img {
@@ -2495,14 +2649,15 @@ select option {
 }
 
 .evidence-box {
-  background: rgba(0, 0, 0, 0.28);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: var(--radius-control);
-  padding: 9px 11px;
+  background: rgba(18, 18, 20, 0.68);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  padding: 10px 11px;
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   line-height: 1.55;
-  color: #e2e8f0;
-  max-height: 210px;
+  color: rgba(235, 235, 245, 0.88);
+  max-height: 220px;
   overflow-y: auto;
 }
 
@@ -2512,36 +2667,57 @@ select option {
 
 .exif-list {
   display: grid;
-  grid-template-columns: 72px 1fr;
-  gap: 6px 8px;
+  grid-template-columns: 74px 1fr;
+  gap: 0 10px;
   font-size: 11.5px;
 }
 
+.exif-list dt,
+.exif-list dd {
+  padding: 5px 0;
+  border-bottom: 1px solid rgba(84, 84, 88, 0.32);
+}
+
+.exif-list dt:last-of-type,
+.exif-list dd:last-of-type {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
 .exif-list dt {
-  color: rgba(235, 235, 245, 0.62);
+  color: rgba(235, 235, 245, 0.58);
 }
 
 .exif-list dd {
-  color: #f5f5f7;
+  color: #ffffff;
   word-break: break-all;
 }
 
-/* ==================== Liquid Glass Modals & Two-Column Settings Sheet ==================== */
+/* ==================== Apple Liquid Glass Sheets & macOS System Settings Window ==================== */
 .modal-backdrop {
   position: fixed;
   inset: 0;
   z-index: 120;
-  background: rgba(4, 8, 16, 0.62);
+  background: rgba(0, 0, 0, 0.50);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
 }
 
+[data-theme="light"] .modal-backdrop {
+  background: rgba(0, 0, 0, 0.28);
+}
+
 .modal-card {
   width: 650px;
   max-width: 100%;
   background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
   box-shadow: var(--overlay-shadow);
   border-radius: var(--radius-panel);
   overflow: hidden;
@@ -2552,11 +2728,11 @@ select option {
 }
 
 .modal-settings {
-  width: 700px;
+  width: 720px;
 }
 
 .modal-header {
-  padding: 16px 20px 14px;
+  padding: 15px 20px 13px;
   border-bottom: 1px solid var(--hairline);
   display: flex;
   align-items: center;
@@ -2578,25 +2754,26 @@ select option {
 }
 
 .icon-btn {
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
-  border: 1px solid var(--hairline);
-  background: var(--glass-elevated);
+  border: none;
+  background: var(--field-bg);
   cursor: pointer;
-  color: var(--text-primary);
+  color: var(--text-secondary);
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background-color 0.14s ease, transform 0.1s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
 }
 
 .icon-btn:hover {
   background: var(--glass-hover);
+  color: var(--text-primary);
 }
 
 .icon-btn:active {
-  transform: scale(0.95);
+  transform: scale(0.94);
 }
 
 .modal-body {
@@ -2616,52 +2793,61 @@ select option {
   margin-bottom: 8px;
 }
 
-/* Two-Column macOS System Settings Layout */
+/* Two-Column macOS System Settings Layout (settings.md) */
 .settings-layout {
   display: flex;
-  min-height: 320px;
+  min-height: 340px;
 }
 
 .settings-sidebar {
-  width: 168px;
+  width: 176px;
   flex-shrink: 0;
-  padding: 14px 10px;
+  padding: 12px 10px;
+  background: rgba(0, 0, 0, 0.10);
   border-right: 1px solid var(--hairline);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
+}
+
+[data-theme="light"] .settings-sidebar {
+  background: rgba(120, 120, 128, 0.06);
 }
 
 .settings-nav-item {
   min-height: 36px;
   display: flex;
   align-items: center;
-  gap: 9px;
-  padding: 8px 12px;
-  border-radius: var(--radius-control);
-  border: 1px solid transparent;
+  gap: 10px;
+  padding: 7px 11px;
+  border-radius: 9px;
+  border: none;
   background: transparent;
-  color: var(--text-secondary);
+  color: var(--text-primary);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 500;
   cursor: pointer;
   text-align: left;
-  transition: background-color 0.14s ease, color 0.14s ease;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.settings-nav-item .ui-svg-icon {
+  color: var(--accent-text);
 }
 
 .settings-nav-item:hover {
-  background: var(--glass-hover);
-  color: var(--text-primary);
+  background: var(--glass-elevated);
 }
 
 .settings-nav-item.active {
   background: var(--glass-active);
-  border-color: rgba(10, 132, 255, 0.30);
   color: var(--text-primary);
+  font-weight: 600;
 }
 
 [data-theme="light"] .settings-nav-item.active {
-  color: #0051a8;
+  background: rgba(0, 122, 255, 0.13);
+  color: var(--accent-text);
 }
 
 .settings-content-area {
@@ -2763,10 +2949,10 @@ select option {
 
 .metric-item strong {
   font-size: 13px;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
-/* Inputs & Modal Buttons */
+/* Concentric Modal Inputs & Finder Directory Browser */
 .path-input-row {
   display: flex;
   gap: 8px;
@@ -2775,22 +2961,23 @@ select option {
 
 .path-input-row input {
   flex: 1;
-  height: 38px;
-  padding: 0 14px;
-  border-radius: 999px;
+  height: 36px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--hairline);
   background: var(--field-bg);
-  box-shadow: var(--input-inner-shadow);
   outline: none;
   font-size: 13px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
 }
 
 [data-theme="light"] .path-input-row input {
-  background: rgba(255, 255, 255, 0.88);
+  background: rgba(255, 255, 255, 0.90);
 }
 
 .path-input-row input:focus {
   border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-glow);
 }
 
 .fs-shortcuts {
@@ -2804,11 +2991,11 @@ select option {
   border: 1px solid var(--hairline);
   border-radius: var(--radius-card);
   overflow: hidden;
-  background: var(--field-bg);
+  background: rgba(0, 0, 0, 0.16);
 }
 
 [data-theme="light"] .fs-browser {
-  background: rgba(255, 255, 255, 0.65);
+  background: rgba(255, 255, 255, 0.72);
 }
 
 .fs-browser-bar {
@@ -2831,7 +3018,7 @@ select option {
 
 .fs-img-hint {
   font-size: 11px;
-  color: var(--accent);
+  color: var(--accent-text);
   font-weight: 600;
 }
 
@@ -2847,10 +3034,11 @@ select option {
   align-items: center;
   justify-content: space-between;
   padding: 6px 10px;
-  border-radius: var(--radius-control);
+  border-radius: 8px;
   cursor: pointer;
   font-size: 12.5px;
   font-weight: 500;
+  transition: background-color 0.12s ease;
 }
 
 .fs-dir-item:hover {
@@ -2860,19 +3048,28 @@ select option {
 .fs-dir-name {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
+}
+
+.fs-dir-name .ui-svg-icon {
+  color: var(--accent-text);
 }
 
 .secondary-btn {
   min-height: 34px;
-  padding: 7px 15px;
-  border-radius: 999px;
+  padding: 7px 14px;
+  border-radius: var(--radius-control);
   border: 1px solid var(--hairline);
   background: var(--glass-elevated);
+  color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   transition: background-color 0.14s ease, transform 0.1s ease;
 }
 
@@ -2886,25 +3083,30 @@ select option {
 
 .danger-outline-btn {
   min-height: 34px;
-  padding: 7px 15px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 69, 58, 0.48);
-  background: rgba(255, 69, 58, 0.13);
-  color: #ff6961;
+  padding: 7px 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(255, 69, 58, 0.42);
+  background: rgba(255, 69, 58, 0.12);
+  color: var(--danger);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
-  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
 }
 
 [data-theme="light"] .danger-outline-btn {
-  color: #d70015;
+  color: var(--red-fill);
 }
 
 .danger-outline-btn:hover {
-  background: var(--danger);
+  background: var(--red-fill);
   border-color: transparent;
-  color: #fff;
+  color: #ffffff;
 }
 
 .danger-outline-btn:active {
@@ -2940,11 +3142,11 @@ select option {
   gap: 8px;
 }
 
-/* Liquid Glass Toast */
+/* Liquid Glass Toast Banner */
 .toast-container {
   position: fixed;
-  top: 20px;
-  right: 22px;
+  top: 18px;
+  right: 20px;
   z-index: 200;
   display: flex;
   flex-direction: column;
@@ -2953,14 +3155,13 @@ select option {
 
 .toast {
   background: var(--glass-surface-strong);
-  border-top: 1px solid var(--glass-border-light);
-  border-left: 1px solid var(--glass-border-light);
-  border-right: 1px solid var(--glass-border-mid);
-  border-bottom: 1px solid var(--glass-border-dark);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
   color: var(--text-primary);
   box-shadow: var(--overlay-shadow);
-  padding: 9px 16px;
-  border-radius: 999px;
+  padding: 9px 15px;
+  border-radius: 12px;
   font-size: 12.5px;
   font-weight: 600;
 }
@@ -2976,11 +3177,11 @@ select option {
 
 /* ==================== Fast/Slow Dual-System VLM Controls ==================== */
 .vlm-capsule-btn {
-  height: 36px;
-  padding: 0 13px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: var(--glass-elevated);
+  height: 34px;
+  padding: 0 12px;
+  border-radius: var(--radius-control);
+  border: none;
+  background: var(--field-bg);
   color: var(--text-secondary);
   font-size: 12px;
   font-weight: 600;
@@ -2989,7 +3190,7 @@ select option {
   gap: 7px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
 }
 
 .vlm-capsule-btn:hover {
@@ -3002,8 +3203,7 @@ select option {
 }
 
 .vlm-capsule-btn.is-active {
-  background: rgba(48, 209, 88, 0.15);
-  border-color: rgba(48, 209, 88, 0.45);
+  background: rgba(48, 209, 88, 0.18);
   color: var(--text-primary);
 }
 
@@ -3121,7 +3321,7 @@ select option {
   overflow: hidden;
 }
 
-/* Top-Left Map Controls (36px accessible hit targets) */
+/* Top-Left Apple Maps Liquid Glass Controls (theme-aware dark & light, 36px crisp targets) */
 .map-controls-bar {
   position: absolute;
   top: 14px;
@@ -3129,10 +3329,12 @@ select option {
   z-index: 12;
   display: flex;
   flex-direction: column;
-  background: rgba(255, 255, 255, 0.94);
-  border: 1px solid rgba(15, 23, 42, 0.14);
-  border-radius: var(--radius-card);
-  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+  background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
+  border-radius: 11px;
+  box-shadow: var(--overlay-shadow);
   overflow: hidden;
 }
 
@@ -3141,7 +3343,7 @@ select option {
   height: 36px;
   border: none;
   background: transparent;
-  color: #1d1d1f;
+  color: var(--text-primary);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -3150,16 +3352,16 @@ select option {
 }
 
 .map-ctrl-btn:hover {
-  background: rgba(0, 122, 255, 0.10);
-  color: #007aff;
+  background: var(--glass-hover);
+  color: var(--accent-text);
 }
 
 .map-ctrl-divider {
   height: 1px;
-  background: rgba(15, 23, 42, 0.10);
+  background: var(--hairline);
 }
 
-/* Floating Quick City Fly-To Pills */
+/* Floating Quick City Fly-To Pills (Liquid Glass over Map) */
 .map-city-pills {
   position: absolute;
   top: 14px;
@@ -3178,21 +3380,24 @@ select option {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 4px 11px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.72);
-  background: rgba(18, 24, 38, 0.82);
-  color: #ffffff;
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--glass-border-mid);
+  background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  backdrop-filter: blur(18px) saturate(180%);
+  color: var(--text-primary);
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
-  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
-  transition: background-color 0.14s ease, transform 0.1s ease;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.20);
+  transition: background-color 0.14s ease, color 0.14s ease, transform 0.1s ease;
 }
 
 .map-city-chip:hover {
-  background: var(--accent);
-  border-color: #ffffff;
+  background: var(--accent-fill);
+  border-color: transparent;
+  color: #ffffff;
 }
 
 .map-city-chip:active {
@@ -3200,16 +3405,23 @@ select option {
 }
 
 .map-city-chip b {
-  background: rgba(255, 255, 255, 0.22);
+  background: var(--field-bg);
   padding: 1px 6px;
-  border-radius: 999px;
+  border-radius: 6px;
   font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
 }
 
-/* Apple System-Blue Count Badges & Flat Circular Photo Markers */
+.map-city-chip:hover b {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* Apple Maps System-Blue Count Badges & Crisp Circular Photo Markers */
 .immich-marker {
   position: absolute;
   transform: translate(-50%, -50%);
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
   pointer-events: auto;
   border: none;
   padding: 0;
@@ -3221,23 +3433,23 @@ select option {
 
 .immich-marker:hover,
 .immich-marker.active {
-  transform: translate(-50%, -50%) scale(1.08);
+  transform: translate(-50%, -50%) scale(1.06);
   z-index: 18;
 }
 
 .immich-count-marker {
   border-radius: 50%;
-  background: #007aff;
+  background: #0071ec;
   border: 2.5px solid #ffffff;
   color: #ffffff;
   display: flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 5px 14px rgba(0, 81, 168, 0.38), 0 1px 3px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.30), 0 1px 3px rgba(0, 0, 0, 0.18);
 }
 
 .immich-count-marker.active {
-  box-shadow: 0 0 0 4px rgba(10, 132, 255, 0.36), 0 6px 18px rgba(0, 81, 168, 0.48);
+  box-shadow: 0 0 0 4px rgba(10, 132, 255, 0.36), 0 6px 18px rgba(0, 0, 0, 0.38);
 }
 
 .immich-count-num {
@@ -3246,18 +3458,20 @@ select option {
   letter-spacing: -0.02em;
 }
 
-/* Hover cover preview card for multi-photo count bubbles */
+/* Hover cover preview card for multi-photo count bubbles (neutral graphite Liquid Glass) */
 .immich-hover-card {
   position: absolute;
   bottom: calc(100% + 10px);
   left: 50%;
   transform: translateX(-50%) translateY(4px);
-  width: 176px;
+  width: 180px;
   padding: 6px;
-  border-radius: var(--radius-card);
-  background: rgba(16, 22, 36, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.36);
+  border-radius: 12px;
+  background: rgba(28, 28, 32, 0.88);
+  -webkit-backdrop-filter: blur(18px) saturate(180%);
+  backdrop-filter: blur(18px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
   display: flex;
   align-items: center;
   gap: 8px;
@@ -3277,7 +3491,7 @@ select option {
 .immich-hover-card img {
   width: 42px;
   height: 42px;
-  border-radius: 7px;
+  border-radius: 6px;
   object-fit: cover;
   flex-shrink: 0;
 }
@@ -3303,7 +3517,7 @@ select option {
   font-size: 10.5px;
 }
 
-/* Circular Framed Photo Marker */
+/* Circular Framed Photo Marker (even 54px diameter -> exact 27px center alignment) */
 .immich-avatar-marker {
   width: 54px;
   height: 54px;
@@ -3315,14 +3529,12 @@ select option {
   border-radius: 50%;
   padding: 2.5px;
   background: #ffffff;
-  border: 2px solid #007aff;
-  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.32);
+  box-shadow: 0 0 0 1.5px rgba(0, 113, 236, 0.85), 0 6px 16px rgba(0, 0, 0, 0.28);
   overflow: hidden;
 }
 
 .immich-avatar-marker.active .immich-avatar-ring {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 4px rgba(10, 132, 255, 0.36), 0 8px 20px rgba(15, 23, 42, 0.42);
+  box-shadow: 0 0 0 3.5px var(--accent), 0 8px 20px rgba(0, 0, 0, 0.38);
 }
 
 .immich-avatar-ring img {
@@ -3336,12 +3548,12 @@ select option {
 .immich-corner-count {
   position: absolute;
   top: -4px;
-  right: -5px;
-  min-width: 21px;
-  height: 21px;
+  right: -4px;
+  min-width: 20px;
+  height: 20px;
   padding: 0 5px;
   border-radius: 999px;
-  background: #007aff;
+  background: #0071ec;
   border: 2px solid #ffffff;
   color: #ffffff;
   font-size: 10.5px;
@@ -3349,7 +3561,7 @@ select option {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  box-shadow: 0 2px 6px rgba(0, 81, 168, 0.36);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.28);
 }
 
 .immich-marker-tooltip {
@@ -3358,9 +3570,11 @@ select option {
   left: 50%;
   transform: translateX(-50%);
   padding: 4px 10px;
-  border-radius: 999px;
-  background: rgba(16, 22, 36, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 8px;
+  background: rgba(28, 28, 32, 0.88);
+  -webkit-backdrop-filter: blur(16px);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
   color: #ffffff;
   font-size: 11px;
   font-weight: 600;
@@ -3369,7 +3583,7 @@ select option {
   visibility: hidden;
   pointer-events: none;
   transition: opacity 0.14s ease;
-  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3);
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.30);
 }
 
 .immich-avatar-marker:hover .immich-marker-tooltip {
@@ -3377,16 +3591,21 @@ select option {
   visibility: visible;
 }
 
-/* Empty GPS Onboarding Floating Banner */
+/* Empty GPS Onboarding Floating Banner (integer pixel centered) */
 .map-empty-banner {
   position: absolute;
   bottom: 16px;
-  left: 50%;
-  transform: translateX(-50%);
+  left: 0;
+  right: 0;
+  margin: 0 auto;
+  width: fit-content;
   z-index: 12;
   padding: 11px 16px;
   border-radius: var(--radius-bar);
   background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
+  backdrop-filter: blur(24px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
   box-shadow: var(--overlay-shadow);
   display: flex;
   align-items: center;
@@ -3410,7 +3629,7 @@ select option {
   color: var(--text-secondary);
 }
 
-/* Right Floating Cluster Photo Drawer */
+/* Right Floating Cluster Photo Drawer (Liquid Glass Sheet over Map) */
 .map-photo-drawer {
   position: absolute;
   top: 14px;
@@ -3420,6 +3639,9 @@ select option {
   max-width: calc(100% - 28px);
   z-index: 16;
   background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
   box-shadow: var(--overlay-shadow);
   border-radius: var(--radius-panel);
   display: flex;
@@ -3467,11 +3689,11 @@ select option {
   padding: 10px;
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 7px;
+  gap: 6px;
   align-content: start;
 }
 
-/* Flat 2D Map Drawer Photo Thumbnails */
+/* Pure Flat 2D Map Drawer Photo Thumbnails */
 .map-drawer-thumb {
   position: relative;
   aspect-ratio: 1 / 1;
@@ -3501,7 +3723,7 @@ select option {
   bottom: 0;
   padding: 10px 5px 3px;
   background: linear-gradient(180deg, rgba(0, 0, 0, 0) 0%, rgba(0, 0, 0, 0.68) 100%);
-  color: #f8fafc;
+  color: #ffffff;
   font-size: 9.5px;
   font-weight: 600;
   white-space: nowrap;
@@ -3509,7 +3731,7 @@ select option {
   text-overflow: ellipsis;
 }
 
-/* Map Pinning Workbench Drawer */
+/* Map Pinning Workbench Drawer (Liquid Glass Sheet over Map) */
 .map-pin-drawer {
   position: absolute;
   left: 14px;
@@ -3519,6 +3741,9 @@ select option {
   max-height: calc(100% - 80px);
   z-index: 17;
   background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(26px) saturate(180%);
+  backdrop-filter: blur(26px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
   box-shadow: var(--overlay-shadow);
   border-radius: var(--radius-panel);
   display: flex;
@@ -3539,7 +3764,7 @@ select option {
 .map-pin-thumb {
   position: relative;
   aspect-ratio: 1 / 1;
-  border-radius: 7px;
+  border-radius: 5px;
   overflow: hidden;
   cursor: pointer;
   border: 2px solid transparent;
@@ -3569,12 +3794,12 @@ select option {
 }
 
 #btn-map-pin-pick-coord.active {
-  background: var(--accent);
+  background: var(--accent-fill);
   color: #ffffff;
   border-color: transparent;
 }
 
-/* Bottom-Right Floating Map Basemap Switcher */
+/* Bottom-Right Apple Maps Segmented Basemap Switcher */
 .map-style-bar {
   position: absolute;
   bottom: 14px;
@@ -3584,33 +3809,36 @@ select option {
   align-items: center;
   gap: 2px;
   padding: 3px;
-  border-radius: 999px;
-  background: rgba(16, 22, 36, 0.86);
-  border: 1px solid rgba(255, 255, 255, 0.25);
-  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.26);
+  border-radius: 10px;
+  background: var(--glass-surface-strong);
+  -webkit-backdrop-filter: blur(22px) saturate(180%);
+  backdrop-filter: blur(22px) saturate(180%);
+  border: 1px solid var(--glass-border-mid);
+  box-shadow: var(--overlay-shadow);
 }
 
 .map-style-pill {
   min-height: 28px;
   border: none;
   background: transparent;
-  color: rgba(248, 250, 252, 0.82);
+  color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 600;
+  font-weight: 500;
   padding: 4px 11px;
-  border-radius: 999px;
+  border-radius: 7px;
   cursor: pointer;
   transition: background-color 0.14s ease, color 0.14s ease;
 }
 
 .map-style-pill:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.12);
+  color: var(--text-primary);
 }
 
 .map-style-pill.active {
-  background: var(--accent);
-  color: #ffffff;
+  background: var(--segment-selected);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14), 0 3px 8px rgba(0, 0, 0, 0.08);
 }
 
 /* ==================== Collapsible Smart-Sorted Persons Sidebar ==================== */
@@ -3620,12 +3848,8 @@ select option {
 }
 
 .person-card.is-named .person-name {
-  color: #64d2ff;
+  color: var(--accent-text);
   font-weight: 600;
-}
-
-[data-theme="light"] .person-card.is-named .person-name {
-  color: #0066cc;
 }
 
 .persons-expand-btn {
@@ -3633,9 +3857,9 @@ select option {
   margin-top: 8px;
   height: 32px;
   padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: var(--glass-elevated);
+  border-radius: var(--radius-control);
+  border: none;
+  background: var(--field-bg);
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 600;
@@ -3714,7 +3938,7 @@ select option {
 }
 
 .dup-group-card {
-  border-radius: 16px;
+  border-radius: 14px;
   background: var(--glass-elevated);
   border: 1px solid var(--hairline);
   padding: 13px 15px;
@@ -3739,23 +3963,18 @@ select option {
 }
 
 .dup-kind-badge {
-  padding: 3px 10px;
-  border-radius: 999px;
+  padding: 3px 9px;
+  border-radius: 7px;
   font-size: 11.5px;
   font-weight: 600;
-  background: rgba(10, 132, 255, 0.18);
-  border: 1px solid rgba(100, 210, 255, 0.38);
-  color: #64d2ff;
+  background: rgba(10, 132, 255, 0.14);
+  border: none;
+  color: var(--accent-text);
 }
 
 .dup-kind-badge.exact {
-  background: rgba(255, 159, 10, 0.18);
-  border-color: rgba(255, 159, 10, 0.45);
-  color: #ffd60a;
-}
-
-[data-theme="light"] .dup-kind-badge {
-  color: #0066cc;
+  background: rgba(255, 159, 10, 0.16);
+  color: var(--warning);
 }
 
 [data-theme="light"] .dup-kind-badge.exact {
@@ -3787,24 +4006,24 @@ select option {
   padding: 9px;
   border-radius: var(--radius-card);
   background: var(--field-bg);
-  border: 1.5px solid var(--hairline);
+  border: 1px solid var(--hairline);
   transition: border-color 0.14s ease, background-color 0.14s ease;
 }
 
 [data-theme="light"] .dup-item-card {
-  background: rgba(255, 255, 255, 0.72);
+  background: rgba(255, 255, 255, 0.84);
 }
 
 .dup-item-card.is-keeper {
   border-color: var(--success);
-  background: rgba(48, 209, 88, 0.11);
+  background: rgba(48, 209, 88, 0.10);
 }
 
-/* Flat 2D Duplicate Preview Thumbnail */
+/* Pure Flat 2D Duplicate Preview Thumbnail */
 .dup-thumb-box {
   width: 84px;
   height: 84px;
-  border-radius: var(--radius-tile);
+  border-radius: 6px;
   overflow: hidden;
   flex-shrink: 0;
   cursor: zoom-in;
@@ -3854,13 +4073,19 @@ select option {
   min-height: 26px;
   align-self: flex-start;
   padding: 3px 10px;
-  border-radius: 999px;
+  border-radius: 7px;
   border: 1px solid var(--hairline);
   background: var(--glass-elevated);
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  transition: background-color 0.14s ease, color 0.14s ease;
+}
+
+.dup-keep-btn:hover {
+  background: var(--glass-hover);
+  color: var(--text-primary);
 }
 
 .dup-item-card.is-keeper .dup-keep-btn {
@@ -3911,10 +4136,25 @@ select option {
   .advanced-filter-panel,
   .selection-dock,
   .modal-card,
-  .toast {
+  .toast,
+  .lightbox-topbar,
+  .lightbox-inspector,
+  .lb-nav,
+  .map-controls-bar,
+  .map-city-chip,
+  .map-photo-drawer,
+  .map-pin-drawer,
+  .map-empty-banner,
+  .map-style-bar,
+  .auth-card {
     background: var(--bg-elevated) !important;
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
+  }
+  .lightbox-topbar,
+  .lightbox-inspector,
+  .lb-nav {
+    background: #1c1c1e !important;
   }
 }
 

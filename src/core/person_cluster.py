@@ -144,23 +144,28 @@ class SFaceIdentityExtractor:
     def extract_verified_faces(
         self,
         photo_id: str,
-        work_img: Image.Image,
+        work_img: Image.Image | np.ndarray,
         verified_candidates: list[dict[str, Any]],
         *,
         avatars_dir: Path | None = None,
     ) -> list[dict[str, Any]]:
         """
-        Given Gate-2-verified real human face candidates on work_img,
+        Given Gate-2-verified real human face candidates on work_img (PIL Image or uint8 RGB ndarray),
         produce avatar crops and 128-D SFace embeddings.
         """
         if not verified_candidates or not self._ensure_loaded():
             return []
 
+        from src.core.hw_accel import atomic_write_webp_array
+
         target_avatars_dir = avatars_dir or self.avatars_dir
 
-        rgb = np.asarray(work_img.convert("RGB"))
+        if isinstance(work_img, np.ndarray):
+            rgb = np.ascontiguousarray(work_img, dtype=np.uint8)
+        else:
+            rgb = np.asarray(work_img.convert("RGB"), dtype=np.uint8)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-        img_w, img_h = work_img.size
+        img_h, img_w = rgb.shape[:2]
 
         extracted: list[dict[str, Any]] = []
         for idx, cand in enumerate(verified_candidates[:20]):
@@ -191,8 +196,8 @@ class SFaceIdentityExtractor:
             avatar_sub.mkdir(parents=True, exist_ok=True)
             avatar_file = avatar_sub / f"face_{photo_id}_{idx}.webp"
             if not avatar_file.exists():
-                crop = work_img.crop((ax1, ay1, ax2, ay2)).resize((160, 160), Image.Resampling.LANCZOS)
-                crop.save(avatar_file, format="WEBP", quality=84)
+                crop_arr = cv2.resize(rgb[ay1:ay2, ax1:ax2], (160, 160), interpolation=cv2.INTER_AREA)
+                atomic_write_webp_array(crop_arr, avatar_file, quality=84)
 
             extracted.append(
                 {

@@ -546,6 +546,8 @@
 
       ctx.save();
       ctx.scale(dpr, dpr);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = "high";
       ctx.fillStyle = style.oceanBg;
       ctx.fillRect(0, 0, w, h);
 
@@ -685,7 +687,8 @@
             <div class="immich-marker-tooltip">${titleLabel} · ${count} 张</div>
           `;
         } else {
-          const sizePx = Math.min(58, 36 + Math.round(Math.log10(count + 1) * 14));
+          let sizePx = Math.min(58, 36 + Math.round(Math.log10(count + 1) * 14));
+          if (sizePx % 2 !== 0) sizePx += 1;
           btn.className = `immich-marker immich-count-marker ${isActive ? "active" : ""}`;
           btn.style.width = `${sizePx}px`;
           btn.style.height = `${sizePx}px`;

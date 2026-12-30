@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
+import io
 from pathlib import Path
+import re
 from typing import Any
 
 import exifread
@@ -62,16 +63,36 @@ def _parse_exif_datetime(raw: str | None) -> str | None:
     return None
 
 
-def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
-    """Extract camera EXIF, sanitized GPS, and timestamp from JPEG/HEIC/TIFF/RAW/PNG."""
-    path = Path(file_path)
-    tags: dict[str, Any] = {}
-    try:
-        with path.open("rb") as f:
-            tags = exifread.process_file(f, details=False)
-    except Exception:
-        tags = {}
+def _extract_orientation_from_tags(tags: dict[str, Any]) -> int:
+    ori_tag = tags.get("Image Orientation")
+    if ori_tag is not None:
+        vals = getattr(ori_tag, "values", None)
+        if vals:
+            try:
+                v = int(vals[0])
+                if 1 <= v <= 8:
+                    return v
+            except Exception:
+                pass
+    return 1
 
+
+def extract_exif_metadata_from_bytes(
+    raw_bytes: bytes,
+    file_path: str | Path,
+    mtime: float | None = None,
+) -> dict[str, Any]:
+    """Zero-disk-reread EXIF, orientation, sanitized GPS, and timestamp parser from in-memory file bytes."""
+    path = Path(file_path)
+    ext = path.suffix.lower()
+    tags: dict[str, Any] = {}
+    if raw_bytes:
+        try:
+            tags = exifread.process_file(io.BytesIO(raw_bytes), details=False)
+        except Exception:
+            tags = {}
+
+    orientation = _extract_orientation_from_tags(tags)
     make = str(tags.get("Image Make", "")).strip()
     model = str(tags.get("Image Model", "")).strip()
     software = str(tags.get("Image Software", "")).strip()
@@ -95,12 +116,20 @@ def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
         lat = _dms_to_decimal(tags["GPS GPSLatitude"], lat_ref)
         lon = _dms_to_decimal(tags["GPS GPSLongitude"], lon_ref)
 
-    # Fallback for HEIC where exifread might not parse ISO BMFF container EXIF directly
-    if not make and not model and path.suffix.lower() in (".heic", ".heif", ".webp", ".png", ".jpg", ".jpeg"):
+    # Fallback for HEIC/WebP/PNG where exifread might not parse ISO BMFF container EXIF directly
+    if (
+        raw_bytes
+        and (not make and not model or orientation == 1)
+        and ext in (".heic", ".heif", ".webp", ".png")
+    ):
         try:
-            with Image.open(path) as img:
+            with Image.open(io.BytesIO(raw_bytes)) as img:
                 pil_exif = img.getexif()
                 if pil_exif:
+                    if orientation == 1:
+                        ori_v = int(pil_exif.get(274, 1) or 1)
+                        if 1 <= ori_v <= 8:
+                            orientation = ori_v
                     make = make or str(pil_exif.get(271, "")).strip()
                     model = model or str(pil_exif.get(272, "")).strip()
                     software = software or str(pil_exif.get(305, "")).strip()
@@ -113,7 +142,6 @@ def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
 
     lat, lon = _sanitize_gps(lat, lon)
     has_camera_exif = bool((make or model) or (exposure and (fnumber or iso)) or lens)
-    # Note: Apple iOS screenshots sometimes set Software or UserComment "Screenshot" without Exposure/FNumber/ISO
     user_comment = str(tags.get("EXIF UserComment", "")).strip()
     is_exif_marked_screenshot = (
         "screenshot" in user_comment.lower() or "screenshot" in software.lower()
@@ -122,9 +150,9 @@ def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
         has_camera_exif = False
 
     if not taken_at:
-        # Fallback to file mtime only when EXIF timestamp is absent (marked in exif_dict)
         try:
-            mtime_dt = datetime.fromtimestamp(path.stat().st_mtime)
+            ts = mtime if mtime is not None else path.stat().st_mtime
+            mtime_dt = datetime.fromtimestamp(ts)
             taken_at = mtime_dt.isoformat(timespec="seconds")
             time_source = "file_mtime"
         except Exception:
@@ -133,6 +161,7 @@ def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
         time_source = "exif"
 
     return {
+        "orientation": orientation,
         "make": make,
         "model": model,
         "software": software,
@@ -148,6 +177,22 @@ def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
         "gps_lat": lat,
         "gps_lon": lon,
     }
+
+
+def extract_exif_metadata(file_path: str | Path) -> dict[str, Any]:
+    """Extract camera EXIF, orientation, sanitized GPS, and timestamp from JPEG/HEIC/TIFF/RAW/PNG."""
+    path = Path(file_path)
+    raw_bytes = b""
+    mtime: float | None = None
+    try:
+        st = path.stat()
+        mtime = st.st_mtime
+        # Read first 2 MiB for standalone EXIF extraction if file is very large (e.g. 60MB RAW), else full bytes
+        with path.open("rb") as f:
+            raw_bytes = f.read(2 * 1024 * 1024) if st.st_size > 2 * 1024 * 1024 else f.read()
+    except Exception:
+        pass
+    return extract_exif_metadata_from_bytes(raw_bytes, path, mtime=mtime)
 
 
 def evaluate_screenshot_metadata_prior(

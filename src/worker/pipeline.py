@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
+from pathlib import Path
+import queue
 import threading
 import time
+from typing import Any, Callable
 import uuid
-from pathlib import Path
-from typing import Any
 
+import cv2
 import numpy as np
 from PIL import Image
 
@@ -17,13 +21,36 @@ from src.core.calibration import LinearProbeCalibrator
 from src.core.config import AppConfig
 from src.core.db import PhotoDatabase
 from src.core.fusion import FusionEngine
+from src.core.hw_accel import (
+    get_hw_accel_status,
+    get_shared_governor_and_writer,
+    wait_for_cached_file,
+)
 from src.core.location_cluster import compute_library_locations
 from src.core.person_cluster import SFaceIdentityExtractor
-from src.core.scanner import NASScanner, ScanCancelledError, normalize_fs_path
-from src.core.thumbnails import crop_upper_sky_region, expand_and_crop_face, prepare_cached_images
+from src.core.scanner import NASScanner, ScanCancelledError, ScanSummary, normalize_fs_path
+from src.core.thumbnails import (
+    PreparedImages,
+    compute_long_slice_boxes,
+    crop_upper_sky_region,
+    expand_and_crop_face,
+    expand_face_bbox_xyxy,
+    prepare_cached_images,
+    upper_sky_bbox_xyxy,
+)
 from src.core.trip_cluster import compute_homes_and_trips
 from src.core.vector_store import VectorStore
 from src.providers.registry import ModelRegistry
+
+
+def _load_rgb_fast(img_path: str | Path) -> np.ndarray:
+    """GIL-releasing OpenCV RGB loader for cached WebP working images (with PIL fallback)."""
+    wait_for_cached_file(img_path)
+    bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+    if bgr is not None:
+        return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    with Image.open(img_path) as raw:
+        return np.asarray(raw.convert("RGB"), dtype=np.uint8)
 
 
 class PipelineEventBus:
@@ -330,7 +357,7 @@ class PhotoPipeline:
         self,
         *,
         pid: str,
-        work_img: Image.Image | None,
+        work_img: Image.Image | np.ndarray | None,
         work_path: str | None,
         gate1_passed: list[dict[str, Any]],
         gate2_reports: list[dict[str, Any]],
@@ -371,30 +398,75 @@ class PhotoPipeline:
                     cached_faces = faces_list
 
         if cached_faces is None:
-            img_obj = work_img
-            opened_here = False
-            if img_obj is None and work_path and Path(work_path).is_file():
-                img_obj = Image.open(work_path).convert("RGB")
-                opened_here = True
-            try:
-                with self._gpu_lock:
-                    if img_obj is not None:
-                        cached_faces = self.person_extractor.extract_verified_faces(
-                            pid,
-                            img_obj,
-                            accepted_cands,
-                            avatars_dir=self.thumbs_dir / "avatars",
-                        )
-                        self.db.save_signal(
-                            pid, "sface_identities", sface_mid, {"faces": cached_faces}
-                        )
-                    else:
-                        cached_faces = []
-            finally:
-                if opened_here and img_obj is not None:
-                    img_obj.close()
+            img_obj: Image.Image | np.ndarray | None = work_img
+            if img_obj is None and work_path:
+                wait_for_cached_file(work_path)
+                if Path(work_path).is_file():
+                    img_obj = _load_rgb_fast(work_path)
+            with self._gpu_lock:
+                if img_obj is not None:
+                    cached_faces = self.person_extractor.extract_verified_faces(
+                        pid,
+                        img_obj,
+                        accepted_cands,
+                        avatars_dir=self.thumbs_dir / "avatars",
+                    )
+                    self.db.save_signal(
+                        pid, "sface_identities", sface_mid, {"faces": cached_faces}
+                    )
+                else:
+                    cached_faces = []
 
         return self.db.assign_photo_faces_and_cluster(pid, cached_faces)
+
+    def _preload_photo_work_rgb(self, photo_row: dict[str, Any]) -> tuple[dict[str, Any], np.ndarray]:
+        """Worker-pool helper: load cached work_rgb or decode unscanned source photo via NVJPG+VIC."""
+        pid = photo_row["photo_id"]
+        work_path = photo_row.get("work_img_path")
+        if work_path:
+            wait_for_cached_file(work_path)
+        if work_path and Path(work_path).is_file():
+            return photo_row, _load_rgb_fast(work_path)
+
+        src_file = self.db.get_photo_primary_file_path(pid)
+        if src_file and Path(src_file).is_file():
+            rt = self.cfg.runtime
+            prepared = prepare_cached_images(
+                photo_id=pid,
+                file_path=src_file,
+                work_cache_dir=self.work_cache_dir,
+                thumbs_dir=self.thumbs_dir,
+                work_max_edge=int(rt.get("work_max_edge", 1280)),
+                long_image_ratio_thresh=float(rt.get("long_image_ratio_thresh", 2.2)),
+                long_image_min_short_edge=int(rt.get("long_image_min_short_edge", 720)),
+                thumb_max_edge=int(rt.get("thumb_max_edge", 384)),
+                webp_quality=int(rt.get("webp_quality", 82)),
+                async_cache_write=True,
+                retain_work_rgb=True,
+                runtime_cfg=rt,
+            )
+            self.db.update_lazy_media_cache(
+                pid,
+                width=prepared.orig_width,
+                height=prepared.orig_height,
+                mime_type=prepared.mime_type,
+                thumb_path=prepared.thumb_path,
+                work_img_path=prepared.work_img_path,
+            )
+            updated_row = {
+                **photo_row,
+                "width": prepared.orig_width,
+                "height": prepared.orig_height,
+                "work_img_path": prepared.work_img_path,
+                "upper_img_path": prepared.upper_img_path,
+                "mid_img_path": prepared.mid_img_path,
+                "thumb_path": prepared.thumb_path,
+                "is_long_image": int(prepared.is_long_image),
+            }
+            assert prepared.work_rgb is not None
+            return updated_row, prepared.work_rgb
+
+        raise FileNotFoundError(f"Working image missing for {pid}: {work_path}")
 
     def infer_single_photo(
         self,
@@ -404,50 +476,19 @@ class PhotoPipeline:
         apply_tags_to_active: bool = True,
         force_recompute: bool = False,
         require_mounted_folder: bool = False,
+        predecoded_work_rgb: np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """Run GPU signals extraction (reusing already-computed signals) and optionally apply fused tags."""
+        """Run GPU signals extraction (using zero-copy CUDA multi-crop preprocess when available) and apply fused tags."""
         pid = photo_row["photo_id"]
         if require_mounted_folder and not self.db.photo_has_active_file(pid, require_mounted_folder=True):
             raise ScanCancelledError(f"Photo unmounted before inference: {pid}")
 
-        work_path = photo_row.get("work_img_path")
-        if not work_path or not Path(work_path).exists():
-            # On-the-fly prepare working cache if user selected an unscanned photo directly for analysis
-            src_file = self.db.get_photo_primary_file_path(pid)
-            if src_file and Path(src_file).is_file():
-                rt = self.cfg.runtime
-                prepared = prepare_cached_images(
-                    photo_id=pid,
-                    file_path=src_file,
-                    work_cache_dir=self.work_cache_dir,
-                    thumbs_dir=self.thumbs_dir,
-                    work_max_edge=int(rt.get("work_max_edge", 1280)),
-                    long_image_ratio_thresh=float(rt.get("long_image_ratio_thresh", 2.2)),
-                    long_image_min_short_edge=int(rt.get("long_image_min_short_edge", 720)),
-                    thumb_max_edge=int(rt.get("thumb_max_edge", 384)),
-                    webp_quality=int(rt.get("webp_quality", 82)),
-                )
-                self.db.update_lazy_media_cache(
-                    pid,
-                    width=prepared.orig_width,
-                    height=prepared.orig_height,
-                    mime_type=prepared.mime_type,
-                    thumb_path=prepared.thumb_path,
-                    work_img_path=prepared.work_img_path,
-                )
-                work_path = prepared.work_img_path
-                photo_row = {
-                    **photo_row,
-                    "width": prepared.orig_width,
-                    "height": prepared.orig_height,
-                    "work_img_path": prepared.work_img_path,
-                    "upper_img_path": prepared.upper_img_path,
-                    "mid_img_path": prepared.mid_img_path,
-                    "thumb_path": prepared.thumb_path,
-                    "is_long_image": int(prepared.is_long_image),
-                }
-            else:
-                raise FileNotFoundError(f"Working image missing for {pid}: {work_path}")
+        if predecoded_work_rgb is not None:
+            work_rgb = np.ascontiguousarray(predecoded_work_rgb, dtype=np.uint8)
+            work_path = photo_row.get("work_img_path")
+        else:
+            photo_row, work_rgb = self._preload_photo_work_rgb(photo_row)
+            work_path = photo_row.get("work_img_path")
 
         emb_id = embedding_model_id or self.cfg.active_models["embedding"]
         face_id = self.cfg.active_models["face"]
@@ -460,14 +501,31 @@ class PhotoPipeline:
         fg_cfg = self.cfg.taxonomy["face_gates"]
         gate1_cfg = fg_cfg["gate1_geometry"]
         expand_ratio = float(gate1_cfg.get("crop_expand_ratio", 1.85))
+        rt_hw_cfg = self.cfg.runtime.get("hardware_accel") or {}
+        use_cuda_pre = bool(rt_hw_cfg.get("enabled", True) and rt_hw_cfg.get("cuda_preprocess_enabled", True))
 
-        with Image.open(work_path) as raw_work:
-            work_img = raw_work.convert("RGB")
+        wh, ww = work_rgb.shape[:2]
+        is_long = bool(photo_row.get("is_long_image"))
+        upper_box: tuple[int, int, int, int] | None = None
+        mid_box: tuple[int, int, int, int] | None = None
+        if is_long:
+            upper_box, mid_box = compute_long_slice_boxes(ww, wh)
+
+        work_pil_lazy: Image.Image | None = None
+
+        def _get_work_pil() -> Image.Image:
+            nonlocal work_pil_lazy
+            if work_pil_lazy is None:
+                work_pil_lazy = Image.fromarray(work_rgb)
+            return work_pil_lazy
 
         # 1. Face Gate 1 detection (reused across embedding model upgrades!)
         if force_recompute or not self.db.has_signal(pid, "face_gate1", face_id):
             with self._gpu_lock:
-                face_sig = face_prov.detect(work_img, gate1_cfg)
+                if hasattr(face_prov, "detect_rgb"):
+                    face_sig = face_prov.detect_rgb(work_rgb, gate1_cfg, use_cuda_preprocess=use_cuda_pre)
+                else:
+                    face_sig = face_prov.detect(_get_work_pil(), gate1_cfg)
             face_payload = face_sig.to_dict()
             self.db.save_signal(pid, "face_gate1", face_id, face_payload)
         else:
@@ -475,16 +533,18 @@ class PhotoPipeline:
 
         # 2. Text layout detection (reused across embedding model upgrades!)
         if force_recompute or not self.db.has_signal(pid, "text_det", text_id):
-            ocr_target_img = work_img
-            if (
-                photo_row.get("is_long_image")
-                and photo_row.get("upper_img_path")
-                and Path(photo_row["upper_img_path"]).exists()
-            ):
-                with Image.open(photo_row["upper_img_path"]) as u_img:
-                    ocr_target_img = u_img.convert("RGB")
             with self._gpu_lock:
-                text_sig = text_prov.detect_layout(ocr_target_img)
+                if hasattr(text_prov, "detect_layout_rgb"):
+                    text_sig = text_prov.detect_layout_rgb(
+                        work_rgb,
+                        crop_xyxy=upper_box if is_long else None,
+                        use_cuda_preprocess=use_cuda_pre,
+                    )
+                else:
+                    ocr_pil = _get_work_pil()
+                    if is_long and upper_box is not None:
+                        ocr_pil = ocr_pil.crop(upper_box)
+                    text_sig = text_prov.detect_layout(ocr_pil)
             self.db.save_signal(pid, "text_det", text_id, text_sig.to_dict())
 
         # 3. Batched Vision Embedding pass: [full_img, sky_upper_crop, (upper_slice, mid_slice), *gate1_face_crops]
@@ -498,27 +558,40 @@ class PhotoPipeline:
         )
 
         if need_emb:
-            batch_imgs: list[Image.Image] = [work_img, crop_upper_sky_region(work_img, 0.65)]
-            has_upper = bool(
-                photo_row.get("upper_img_path") and Path(photo_row["upper_img_path"]).exists()
-            )
-            has_mid = bool(
-                photo_row.get("mid_img_path") and Path(photo_row["mid_img_path"]).exists()
-            )
-            if has_upper:
-                with Image.open(photo_row["upper_img_path"]) as ui:
-                    batch_imgs.append(ui.convert("RGB"))
-            if has_mid:
-                with Image.open(photo_row["mid_img_path"]) as mi:
-                    batch_imgs.append(mi.convert("RGB"))
+            has_upper = bool(is_long and upper_box is not None)
+            has_mid = bool(is_long and mid_box is not None)
 
-            for cand in gate1_passed:
-                batch_imgs.append(
-                    expand_and_crop_face(work_img, cand["bbox_xyxy"], expand_ratio=expand_ratio)
-                )
+            if hasattr(emb_prov, "embed_rgb_crops"):
+                crop_boxes: list[tuple[int, int, int, int]] = [
+                    (0, 0, ww, wh),
+                    upper_sky_bbox_xyxy(ww, wh, 0.65),
+                ]
+                if has_upper and upper_box is not None:
+                    crop_boxes.append(upper_box)
+                if has_mid and mid_box is not None:
+                    crop_boxes.append(mid_box)
+                for cand in gate1_passed:
+                    crop_boxes.append(
+                        expand_face_bbox_xyxy(ww, wh, cand["bbox_xyxy"], expand_ratio=expand_ratio)
+                    )
+                with self._gpu_lock:
+                    emb_outs = emb_prov.embed_rgb_crops(
+                        work_rgb, crop_boxes, use_cuda_preprocess=use_cuda_pre
+                    )
+            else:
+                w_pil = _get_work_pil()
+                batch_imgs: list[Image.Image] = [w_pil, crop_upper_sky_region(w_pil, 0.65)]
+                if has_upper and upper_box is not None:
+                    batch_imgs.append(w_pil.crop(upper_box))
+                if has_mid and mid_box is not None:
+                    batch_imgs.append(w_pil.crop(mid_box))
+                for cand in gate1_passed:
+                    batch_imgs.append(
+                        expand_and_crop_face(w_pil, cand["bbox_xyxy"], expand_ratio=expand_ratio)
+                    )
+                with self._gpu_lock:
+                    emb_outs = emb_prov.embed_images(batch_imgs)
 
-            with self._gpu_lock:
-                emb_outs = emb_prov.embed_images(batch_imgs)
             cursor = 0
             global_vec = emb_outs[cursor].vector
             cursor += 1
@@ -586,7 +659,7 @@ class PhotoPipeline:
                 try:
                     with self._gpu_lock:
                         vlm_res = verifier.classify_photo_9cat(
-                            work_img,
+                            _get_work_pil(),
                             context_hints={
                                 "has_camera_exif": bool(photo_row.get("has_camera_exif")),
                                 "trip_id": photo_row.get("trip_id"),
@@ -614,7 +687,7 @@ class PhotoPipeline:
         active_tag_names = {t["tag"] for t in applied}
         face_count = self._sync_person_clusters_for_photo(
             pid=pid,
-            work_img=work_img,
+            work_img=work_rgb,
             work_path=work_path,
             gate1_passed=gate1_passed,
             gate2_reports=decision.gate2_face_reports,
@@ -646,6 +719,74 @@ class PhotoPipeline:
             "suppressed": decision.suppressed_tags,
         }
 
+    def _run_prefetched_gpu_batch(
+        self,
+        targets: list[dict[str, Any]],
+        *,
+        on_item: Callable[[dict[str, Any], np.ndarray], None],
+        should_cancel: Callable[[], bool],
+        on_progress: Callable[[int, int], None] | None = None,
+    ) -> tuple[int, int]:
+        """Overlap multi-threaded image prefetch/decode on worker cores with GPU TensorRT inference."""
+        total = len(targets)
+        if total == 0:
+            return 0, 0
+
+        governor, cache_writer = get_shared_governor_and_writer(self.cfg.runtime)
+        decode_workers = governor.plan.decode_workers
+        max_inflight = governor.plan.inflight_queue_size
+        processed = 0
+        errors = 0
+
+        with governor.pin_current_thread_temporarily(), self.vectors.batch_writes():
+            with ThreadPoolExecutor(
+                max_workers=decode_workers,
+                thread_name_prefix="gpu-prefetch",
+                initializer=governor.init_worker_thread,
+            ) as pool:
+                inflight: deque[tuple[dict[str, Any], Future[tuple[dict[str, Any], np.ndarray]]]] = deque()
+                it = iter(targets)
+                exhausted = False
+
+                def _fill() -> None:
+                    nonlocal exhausted
+                    while not exhausted and len(inflight) < max_inflight:
+                        if should_cancel():
+                            exhausted = True
+                            break
+                        try:
+                            row = next(it)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        inflight.append((row, pool.submit(self._preload_photo_work_rgb, row)))
+
+                _fill()
+                while inflight:
+                    if should_cancel():
+                        for _, f in inflight:
+                            f.cancel()
+                        break
+                    orig_row, fut = inflight.popleft()
+                    try:
+                        upd_row, work_rgb = fut.result()
+                        on_item(upd_row, work_rgb)
+                        del work_rgb
+                    except ScanCancelledError:
+                        for _, f in inflight:
+                            f.cancel()
+                        raise
+                    except Exception as exc:
+                        errors += 1
+                        self.db.mark_photo_status(orig_row["photo_id"], "error", str(exc))
+                    processed += 1
+                    if on_progress and (processed % 3 == 0 or processed == total):
+                        on_progress(processed, total)
+                    _fill()
+
+        cache_writer.flush()
+        return processed, errors
+
     def run_scan_and_classify(
         self,
         target_dir: str | Path,
@@ -654,8 +795,13 @@ class PhotoPipeline:
         require_mounted_folder: bool = False,
         scope_to_target_folder: bool = True,
     ) -> dict[str, Any]:
-        """Full Two-Pass NAS folder scan & classification with cooperative cancellation & folder-scoped inference."""
-        resolved_str = str(Path(target_dir).resolve())
+        """
+        Hardware-Accelerated Multi-Threaded Streaming Scan & Classification Pipeline:
+        - Overlaps 4-worker Pass-1 (single-read blake3 + EXIF + 2x NVJPG/VIC + async WebP) concurrently
+          with Pass-2 GPU TensorRT FP16 + CUDA multi-crop inference via a bounded in-memory queue.
+        - Eliminates redundant disk write-then-read of 1280px working images while reserving 3 OS/UI CPU cores.
+        """
+        resolved_str = normalize_fs_path(target_dir)
         jid = job_id or f"scan_{uuid.uuid4().hex[:10]}"
         if job_id is None:
             self.db.create_job(jid, "scan", target_path=resolved_str)
@@ -665,95 +811,276 @@ class PhotoPipeline:
             require_mounted_folder and not self.db.is_path_under_mounted_folders(resolved_str)
         )
 
-        try:
-            if check_cancel():
-                raise ScanCancelledError("Job cancelled before Pass 1")
+        governor, cache_writer = get_shared_governor_and_writer(self.cfg.runtime)
+        q_cap = governor.plan.inflight_queue_size
+        gpu_queue: queue.Queue[tuple[dict[str, Any], np.ndarray | None] | None] = queue.Queue(maxsize=q_cap)
+        emb_id = self.cfg.active_models["embedding"]
 
-            self.events.publish({"type": "job_progress", "job_id": jid, "stage": "pass1_scan", "processed": 0, "total": 0})
-            scan_sum = self.scanner.scan_pass1(
-                resolved_str,
-                on_progress=lambda cur, tot: self.events.publish(
-                    {"type": "job_progress", "job_id": jid, "stage": "pass1_scan", "processed": cur, "total": tot}
-                ),
-                should_cancel=check_cancel,
-                require_mounted_folder=require_mounted_folder,
+        enqueued_pids: set[str] = set()
+        enq_lock = threading.Lock()
+        prog_lock = threading.Lock()
+        # Identify photos already in DB before Pass 1 that still require GPU inference so they aren't double-counted
+        pre_scoped = self.db.list_all_photos_metadata(
+            folder_prefix=resolved_str if scope_to_target_folder else None
+        )
+        pre_need_gpu_pids = {
+            p["photo_id"]
+            for p in pre_scoped
+            if p["status"] != "error"
+            and (
+                p["status"] in ("pending", "unscanned")
+                or not self.db.has_signal(p["photo_id"], "face_crop_embeddings", emb_id)
             )
+        }
+        progress_tracker: dict[str, int] = {
+            "total": 0,
+            "done": 0,
+            "last_emitted_done": -1,
+            "last_emitted_total": -1,
+        }
+        producer_state: dict[str, Any] = {
+            "scan_sum": None,
+            "error": None,
+            "pass1_done": False,
+        }
 
-            if check_cancel():
-                raise ScanCancelledError("Job cancelled after Pass 1")
-
-            trip_sum = self._refresh_global_trips()
-            self.refresh_global_locations()
-            self.events.publish(
-                {
-                    "type": "scan_pass1_done",
-                    "job_id": jid,
-                    "discovered": scan_sum.discovered_files,
-                    "newly_queued": scan_sum.newly_queued_for_gpu,
-                }
-            )
-
-            scoped_photos = self.db.list_all_photos_metadata(
-                folder_prefix=resolved_str if scope_to_target_folder else None
-            )
-            emb_id = self.cfg.active_models["embedding"]
-            to_process = [
-                p
-                for p in scoped_photos
-                if p["status"] != "error"
-                and (
-                    p["status"] in ("pending", "unscanned")
-                    or not self.db.has_signal(p["photo_id"], "face_crop_embeddings", emb_id)
+        def _emit_overall_progress(*, add_done: int = 0, set_total: int | None = None, add_total: int = 0, force: bool = False) -> None:
+            with prog_lock:
+                if set_total is not None:
+                    progress_tracker["total"] = max(progress_tracker["total"], int(set_total))
+                if add_total > 0:
+                    progress_tracker["total"] += int(add_total)
+                if add_done > 0:
+                    progress_tracker["done"] += int(add_done)
+                tot = max(progress_tracker["total"], progress_tracker["done"])
+                progress_tracker["total"] = tot
+                cur = progress_tracker["done"]
+                should_send = (
+                    force
+                    or (tot != progress_tracker["last_emitted_total"])
+                    or (cur == tot and tot > 0)
+                    or (cur - progress_tracker["last_emitted_done"] >= 2)
                 )
-            ]
+                if not should_send:
+                    return
+                progress_tracker["last_emitted_done"] = cur
+                progress_tracker["last_emitted_total"] = tot
 
-            self.db.update_job(jid, total_items=len(to_process), processed_items=0)
+            self.db.update_job(jid, processed_items=cur, total_items=tot)
             self.events.publish(
                 {
                     "type": "job_progress",
                     "job_id": jid,
-                    "stage": "pass2_gpu",
-                    "processed": 0,
-                    "total": len(to_process),
+                    "stage": "overall",
+                    "processed": cur,
+                    "total": tot,
                 }
             )
+
+        def _push_queue_cancellable(item: tuple[dict[str, Any], np.ndarray | None]) -> None:
+            while True:
+                if check_cancel():
+                    raise ScanCancelledError("Job cancelled while streaming to GPU")
+                try:
+                    gpu_queue.put(item, timeout=0.05)
+                    return
+                except queue.Full:
+                    continue
+
+        def _on_file_settled_no_gpu(kind: str, settled_pid: str) -> None:
+            if kind == "unchanged" and settled_pid and settled_pid in pre_need_gpu_pids:
+                # This file will still run GPU in `leftover` below; count it when GPU finishes
+                return
+            _emit_overall_progress(add_done=1)
+
+        def _on_pass1_photo_prepared(p_row: dict[str, Any], prep: PreparedImages | None) -> None:
+            pid = p_row["photo_id"]
+            is_dup_of_enqueued = False
+            with enq_lock:
+                if pid in enqueued_pids:
+                    is_dup_of_enqueued = True
+                else:
+                    enqueued_pids.add(pid)
+            if is_dup_of_enqueued:
+                _emit_overall_progress(add_done=1)
+                return
+            work_arr = prep.work_rgb if prep is not None else None
+            _push_queue_cancellable((p_row, work_arr))
+
+        def _producer_main() -> None:
+            governor.init_worker_thread()
+            try:
+                scan_sum = self.scanner.scan_pass1(
+                    resolved_str,
+                    on_progress=None,
+                    should_cancel=check_cancel,
+                    require_mounted_folder=require_mounted_folder,
+                    on_total_discovered=lambda tot: _emit_overall_progress(set_total=tot, force=True),
+                    on_file_settled=_on_file_settled_no_gpu,
+                    on_photo_prepared=_on_pass1_photo_prepared,
+                    retain_work_rgb=True,
+                    flush_cache_on_exit=False,
+                )
+                producer_state["scan_sum"] = scan_sum
+                producer_state["pass1_done"] = True
+                self.events.publish(
+                    {
+                        "type": "scan_pass1_done",
+                        "job_id": jid,
+                        "discovered": scan_sum.discovered_files,
+                        "newly_queued": scan_sum.newly_queued_for_gpu,
+                    }
+                )
+
+                if check_cancel():
+                    raise ScanCancelledError("Job cancelled after Pass 1")
+
+                # Pick up any pre-existing pending/unscanned photos in scope that Pass 1 skipped as unchanged
+                scoped_now = self.db.list_all_photos_metadata(
+                    folder_prefix=resolved_str if scope_to_target_folder else None
+                )
+                with enq_lock:
+                    already_enq = set(enqueued_pids)
+                leftover = [
+                    p
+                    for p in scoped_now
+                    if p["photo_id"] not in already_enq
+                    and p["status"] != "error"
+                    and (
+                        p["status"] in ("pending", "unscanned")
+                        or not self.db.has_signal(p["photo_id"], "face_crop_embeddings", emb_id)
+                    )
+                ]
+                extra_outside = sum(1 for lp in leftover if lp["photo_id"] not in pre_need_gpu_pids)
+                with enq_lock:
+                    for lp in leftover:
+                        enqueued_pids.add(lp["photo_id"])
+                if extra_outside > 0:
+                    _emit_overall_progress(add_total=extra_outside, force=True)
+
+                if leftover:
+                    with ThreadPoolExecutor(
+                        max_workers=governor.plan.decode_workers,
+                        thread_name_prefix="leftover-prefetch",
+                        initializer=governor.init_worker_thread,
+                    ) as pre_pool:
+                        win: deque[tuple[dict[str, Any], Future[tuple[dict[str, Any], np.ndarray]]]] = deque()
+                        l_it = iter(leftover)
+                        l_done = False
+
+                        def _fill_leftover() -> None:
+                            nonlocal l_done
+                            while not l_done and len(win) < q_cap:
+                                if check_cancel():
+                                    l_done = True
+                                    break
+                                try:
+                                    nxt_r = next(l_it)
+                                except StopIteration:
+                                    l_done = True
+                                    break
+                                win.append((nxt_r, pre_pool.submit(self._preload_photo_work_rgb, nxt_r)))
+
+                        _fill_leftover()
+                        while win:
+                            if check_cancel():
+                                for _, f in win:
+                                    f.cancel()
+                                raise ScanCancelledError("Job cancelled during leftover prefetch")
+                            orig_r, fut = win.popleft()
+                            try:
+                                upd_r, rgb_arr = fut.result()
+                                _push_queue_cancellable((upd_r, rgb_arr))
+                            except ScanCancelledError:
+                                raise
+                            except Exception as exc:
+                                # Push row with None array so consumer records infer_error cleanly
+                                _push_queue_cancellable(({**orig_r, "_preload_err": str(exc)}, None))
+                            _fill_leftover()
+            except BaseException as exc:
+                producer_state["error"] = exc
+            finally:
+                while True:
+                    try:
+                        gpu_queue.put(None, timeout=0.05)
+                        break
+                    except queue.Full:
+                        try:
+                            gpu_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+
+        try:
+            if check_cancel():
+                raise ScanCancelledError("Job cancelled before Pass 1")
+
+            _emit_overall_progress(set_total=0, force=True)
+            prod_thread = threading.Thread(
+                target=_producer_main,
+                name=f"scan-producer-{jid}",
+                daemon=True,
+            )
+            prod_thread.start()
+
             processed = 0
             infer_errors = 0
 
-            for p_row in to_process:
-                if check_cancel():
-                    raise ScanCancelledError("Job cancelled during Pass 2 GPU classification")
-                try:
-                    self.infer_single_photo(p_row, require_mounted_folder=require_mounted_folder)
-                except ScanCancelledError:
-                    raise
-                except Exception as exc:
-                    infer_errors += 1
-                    self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
-                processed += 1
-                if processed % 3 == 0 or processed == len(to_process):
-                    self.db.update_job(jid, processed_items=processed)
-                    self.events.publish(
-                        {
-                            "type": "job_progress",
-                            "job_id": jid,
-                            "stage": "pass2_gpu",
-                            "processed": processed,
-                            "total": len(to_process),
-                        }
-                    )
-                time.sleep(0.003)
+            with governor.pin_current_thread_temporarily(), self.vectors.batch_writes():
+                while True:
+                    if check_cancel():
+                        raise ScanCancelledError("Job cancelled during streaming GPU classification")
+                    if producer_state["error"] is not None and gpu_queue.empty():
+                        break
+                    try:
+                        item = gpu_queue.get(timeout=0.05)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        break
+
+                    p_row, pre_rgb = item
+                    del item
+                    if "_preload_err" in p_row:
+                        infer_errors += 1
+                        self.db.mark_photo_status(p_row["photo_id"], "error", str(p_row["_preload_err"]))
+                    else:
+                        try:
+                            self.infer_single_photo(
+                                p_row,
+                                require_mounted_folder=require_mounted_folder,
+                                predecoded_work_rgb=pre_rgb,
+                            )
+                        except ScanCancelledError:
+                            raise
+                        except Exception as exc:
+                            infer_errors += 1
+                            self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
+                        finally:
+                            pre_rgb = None
+
+                    processed += 1
+                    _emit_overall_progress(add_done=1, force=(processed % 2 == 0 or producer_state["pass1_done"]))
+
+            prod_thread.join(timeout=10.0)
+            if producer_state["error"] is not None:
+                raise producer_state["error"]
+
+            # Ensure all background async WebP cache writes are persisted on disk before job completion
+            cache_writer.flush()
 
             if check_cancel():
                 raise ScanCancelledError("Job cancelled before post-fusion")
 
-            already_done = [
-                p
-                for p in scoped_photos
-                if p["status"] == "indexed" and p["photo_id"] not in {x["photo_id"] for x in to_process}
-            ]
-            if already_done:
-                self._refuse_photo_rows(already_done, emb_id)
+            scan_sum: ScanSummary = producer_state["scan_sum"]
+            trip_sum = self._refresh_global_trips()
+
+            # Sub-second 0-GPU global consistency re-fusion so trip_id ('旅行') & thresholds apply across all photos
+            scoped_photos = self.db.list_all_photos_metadata(
+                folder_prefix=resolved_str if scope_to_target_folder else None
+            )
+            indexed_in_scope = [p for p in scoped_photos if p["status"] == "indexed"]
+            if indexed_in_scope:
+                self._refuse_photo_rows(indexed_in_scope, emb_id)
 
             vlm_sum = self.drain_vlm_review_queue()
             verifier = self.registry.get_verifier_provider()
@@ -779,8 +1106,10 @@ class PhotoPipeline:
                 "pass2_gpu_processed": processed,
                 "pass2_errors": infer_errors,
                 "gate3_vlm": vlm_sum,
+                "hardware_accel": get_hw_accel_status(self.cfg.runtime),
             }
-            self.db.update_job(jid, status="completed", detail=summary)
+            final_tot = max(progress_tracker["total"], progress_tracker["done"], scan_sum.discovered_files)
+            self.db.update_job(jid, status="completed", processed_items=final_tot, total_items=final_tot, detail=summary)
             self.events.publish({"type": "job_completed", "job_id": jid, "summary": summary})
             return summary
         except ScanCancelledError as c_exc:
@@ -839,38 +1168,37 @@ class PhotoPipeline:
                 {
                     "type": "job_progress",
                     "job_id": jid,
-                    "stage": "reanalyze_gpu",
+                    "stage": "overall",
                     "processed": 0,
                     "total": len(targets),
                 }
             )
 
-            processed = 0
-            errors = 0
-            for p_row in targets:
-                if self.is_cancelled(jid):
-                    cancel_res = {"job_id": jid, "status": "cancelled", "reanalyzed": processed}
-                    self.db.update_job(jid, status="cancelled", detail=cancel_res)
-                    self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": cancel_res})
-                    return cancel_res
-                try:
-                    self.infer_single_photo(p_row, force_recompute=True)
-                except Exception as exc:
-                    errors += 1
-                    self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
-                processed += 1
-                if processed % 3 == 0 or processed == len(targets):
-                    self.db.update_job(jid, processed_items=processed)
-                    self.events.publish(
-                        {
-                            "type": "job_progress",
-                            "job_id": jid,
-                            "stage": "reanalyze_gpu",
-                            "processed": processed,
-                            "total": len(targets),
-                        }
-                    )
-                time.sleep(0.003)
+            def _on_reanalyze_progress(done_cnt: int, tot_cnt: int) -> None:
+                self.db.update_job(jid, processed_items=done_cnt)
+                self.events.publish(
+                    {
+                        "type": "job_progress",
+                        "job_id": jid,
+                        "stage": "overall",
+                        "processed": done_cnt,
+                        "total": tot_cnt,
+                    }
+                )
+
+            processed, errors = self._run_prefetched_gpu_batch(
+                targets,
+                on_item=lambda row, rgb: self.infer_single_photo(
+                    row, force_recompute=True, predecoded_work_rgb=rgb
+                ),
+                should_cancel=lambda: self.is_cancelled(jid),
+                on_progress=_on_reanalyze_progress,
+            )
+            if self.is_cancelled(jid):
+                cancel_res = {"job_id": jid, "status": "cancelled", "reanalyzed": processed}
+                self.db.update_job(jid, status="cancelled", detail=cancel_res)
+                self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": cancel_res})
+                return cancel_res
 
             self.refresh_global_locations()
 
@@ -1145,31 +1473,36 @@ class PhotoPipeline:
                 {
                     "type": "job_progress",
                     "job_id": jid,
-                    "stage": f"reindex_{target_embedding_model_id}",
+                    "stage": "overall",
                     "processed": 0,
                     "total": len(rows),
                 }
             )
 
-            done = 0
-            for p_row in rows:
-                self.infer_single_photo(
-                    p_row,
-                    embedding_model_id=target_embedding_model_id,
-                    apply_tags_to_active=False,
-                )
-                done += 1
-                if done % 5 == 0 or done == len(rows):
-                    self.db.update_job(jid, processed_items=done)
+            def _on_reindex_progress(done_cnt: int, tot_cnt: int) -> None:
+                if done_cnt % 5 == 0 or done_cnt == tot_cnt:
+                    self.db.update_job(jid, processed_items=done_cnt)
                     self.events.publish(
                         {
                             "type": "job_progress",
                             "job_id": jid,
-                            "stage": f"reindex_{target_embedding_model_id}",
-                            "processed": done,
-                            "total": len(rows),
+                            "stage": "overall",
+                            "processed": done_cnt,
+                            "total": tot_cnt,
                         }
                     )
+
+            done, _ = self._run_prefetched_gpu_batch(
+                rows,
+                on_item=lambda p_row, rgb: self.infer_single_photo(
+                    p_row,
+                    embedding_model_id=target_embedding_model_id,
+                    apply_tags_to_active=False,
+                    predecoded_work_rgb=rgb,
+                ),
+                should_cancel=lambda: self.is_cancelled(jid),
+                on_progress=_on_reindex_progress,
+            )
 
             if activate_on_complete:
                 self.cfg.models["active_models"]["embedding"] = target_embedding_model_id

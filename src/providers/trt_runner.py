@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import ctypes
-import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+import threading
+from typing import Any, Callable
 
 import numpy as np
 
@@ -62,11 +62,37 @@ class _CudaRuntime:
         ]
         self.lib.cudaMemGetInfo.restype = ctypes.c_int
 
+        # Use event-driven blocking sync (cudaDeviceScheduleBlockingSync = 0x04) instead of busy-spinning a CPU core
+        try:
+            self.lib.cudaSetDeviceFlags.argtypes = [ctypes.c_uint]
+            self.lib.cudaSetDeviceFlags.restype = ctypes.c_int
+            self.lib.cudaSetDeviceFlags(ctypes.c_uint(4))
+        except Exception:
+            pass
+
         self.stream = ctypes.c_void_p()
         rc = self.lib.cudaStreamCreate(ctypes.byref(self.stream))
         if rc != 0:
             raise RuntimeError(f"cudaStreamCreate failed: rc={rc}")
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self._staged_rgb_token: tuple[int, int, int, int] | None = None
+
+    def stage_rgb_for_preprocess(self, rgb_hwc: np.ndarray) -> bool:
+        """Upload uint8 HWC working image to pooled GPU staging buffer ONCE across SCRFD + PP-OCR + SigLIP2."""
+        from src.core.hw_accel import get_native_accel
+
+        native = get_native_accel()
+        if not native.cuda_preprocess_available():
+            return False
+        arr = np.ascontiguousarray(rgb_hwc, dtype=np.uint8)
+        token = (id(rgb_hwc), int(arr.ctypes.data), int(arr.shape[1]), int(arr.shape[0]))
+        with self.lock:
+            if self._staged_rgb_token == token:
+                return True
+            ok = native.cuda_upload_rgb(arr, int(self.stream.value or 0))
+            if ok:
+                self._staged_rgb_token = token
+            return ok
 
     def malloc(self, nbytes: int) -> ctypes.c_void_p:
         ptr = ctypes.c_void_p()
@@ -236,6 +262,60 @@ class TRTEngineSession:
                 for name, arr in host_outputs.items()
             }
 
+    def run_device_populated(
+        self,
+        input_name: str,
+        input_shape: tuple[int, ...],
+        populate_fn: Callable[[int, bool, int], bool],
+    ) -> dict[str, np.ndarray] | None:
+        """
+        Zero-H2D-float-copy execution: `populate_fn(dst_dev_ptr, is_fp16, stream_handle)` writes
+        normalized input tensor directly on GPU into TensorRT's pooled input device buffer.
+        """
+        with self.cuda.lock:
+            if input_name not in self.tensor_dtypes:
+                return None
+            in_dtype = self.tensor_dtypes[input_name]
+            shape_tup = tuple(int(x) for x in input_shape)
+            if not self.context.set_input_shape(input_name, shape_tup):
+                raise RuntimeError(f"Invalid shape {shape_tup} for TensorRT input '{input_name}'")
+
+            elem_count = 1
+            for d in shape_tup:
+                elem_count *= d
+            in_nbytes = elem_count * int(in_dtype.itemsize)
+            in_ptr = self._ensure_buffer(input_name, in_nbytes)
+            self.context.set_tensor_address(input_name, int(in_ptr.value))
+
+            host_outputs: dict[str, np.ndarray] = {}
+            for name in self.output_names:
+                shape = tuple(int(x) for x in self.context.get_tensor_shape(name))
+                if any(dim < 0 for dim in shape):
+                    raise RuntimeError(f"Unresolved dynamic output shape {shape} for '{name}'")
+                out_arr = np.empty(shape, dtype=self.tensor_dtypes[name])
+                ptr = self._ensure_buffer(name, out_arr.nbytes)
+                self.context.set_tensor_address(name, int(ptr.value))
+                host_outputs[name] = out_arr
+
+            stream_handle = int(self.cuda.stream.value or 0)
+            is_fp16 = in_dtype == np.dtype(np.float16)
+            if not populate_fn(int(in_ptr.value), is_fp16, stream_handle):
+                return None
+
+            ok = self.context.execute_async_v3(stream_handle)
+            if not ok:
+                raise RuntimeError("TensorRT execute_async_v3 failed")
+
+            for name, out_arr in host_outputs.items():
+                self.cuda.memcpy_d2h_async(out_arr, self._buffers[name].ptr)
+
+            self.cuda.sync()
+
+            return {
+                name: (arr.astype(np.float32) if arr.dtype == np.float16 else arr)
+                for name, arr in host_outputs.items()
+            }
+
     def close(self) -> None:
         with self.cuda.lock:
             for buf in self._buffers.values():
@@ -385,6 +465,20 @@ class UnifiedModelSession:
         if self._trt_sess is not None:
             return self._trt_sess.output_names
         return [o.name for o in self._ort_sess.get_outputs()]
+
+    @property
+    def is_tensorrt(self) -> bool:
+        return self._trt_sess is not None
+
+    def run_device_populated(
+        self,
+        input_name: str,
+        input_shape: tuple[int, ...],
+        populate_fn: Callable[[int, bool, int], bool],
+    ) -> dict[str, np.ndarray] | None:
+        if self._trt_sess is None:
+            return None
+        return self._trt_sess.run_device_populated(input_name, input_shape, populate_fn)
 
     def run(self, feed: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
         if self._trt_sess is not None:

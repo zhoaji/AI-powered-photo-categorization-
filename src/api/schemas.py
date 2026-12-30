@@ -156,3 +156,4 @@ class HealthResponse(BaseModel):
     unified_memory: dict[str, Any]
     tag_counts: dict[str, int]
     models_runtime: dict[str, Any]
+    hardware_accel: dict[str, Any] = Field(default_factory=dict)

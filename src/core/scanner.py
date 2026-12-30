@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
-import os
-import re
-import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
+import json
+import os
 from pathlib import Path
+import re
+import threading
+import time
 from typing import Any, Callable
 
 import blake3
 
 from src.core.config import AppConfig
 from src.core.db import PhotoDatabase
-from src.core.exif_rules import extract_exif_metadata
-from src.core.thumbnails import prepare_cached_images
+from src.core.exif_rules import extract_exif_metadata, extract_exif_metadata_from_bytes
+from src.core.hw_accel import get_shared_governor_and_writer
+from src.core.thumbnails import PreparedImages, prepare_cached_images
 
 LIVE_PAIRABLE_IMAGE_EXTS = {".heic", ".heif", ".jpg", ".jpeg"}
 LIVE_COMPANION_VIDEO_EXTS = (".MOV", ".mov", ".MP4", ".mp4")
@@ -147,6 +152,7 @@ class NASScanner:
         self.db = db
         self._work_cache_dir = work_cache_dir
         self._thumbs_dir = thumbs_dir
+        self._pid_shard_locks = [threading.Lock() for _ in range(64)]
 
     def iter_valid_image_files(
         self,
@@ -358,8 +364,19 @@ class NASScanner:
         on_progress: Callable[[int, int], None] | None = None,
         should_cancel: Callable[[], bool] | None = None,
         require_mounted_folder: bool = False,
+        *,
+        on_total_discovered: Callable[[int], None] | None = None,
+        on_file_settled: Callable[[str, str], None] | None = None,
+        on_photo_prepared: Callable[[dict[str, Any], PreparedImages | None], None] | None = None,
+        retain_work_rgb: bool = False,
+        flush_cache_on_exit: bool = True,
     ) -> ScanSummary:
-        """Pass 1: Content blake3 dedup, full EXIF extraction, Live Photo pairing, and 1280px working cache."""
+        """
+        Multi-Threaded Hardware-Accelerated Pass 1:
+        - Parallel worker pool pinned to non-reserved CPU cores (keeping OS/UI/SMB cores 100% responsive).
+        - Single-pass file read into memory -> GIL-releasing blake3 hash -> zero-reread EXIF -> 2x NVJPG + VIC decode/scale.
+        - Asynchronous background WebP cache persistence + optional direct in-memory streaming handoff to GPU Pass 2.
+        """
         root_str = normalize_fs_path(root_dir)
         root = Path(root_str)
         if not root.exists() or not root.is_dir():
@@ -369,7 +386,6 @@ class NASScanner:
             raise ScanCancelledError("Scan cancelled before start")
 
         if not require_mounted_folder:
-            # CLI / standalone mode auto-registers folder; Web Studio requires folder to remain mounted
             self.db.add_or_get_folder(str(root), root.name)
         elif not self.db.is_path_under_mounted_folders(str(root)):
             raise ScanCancelledError(f"Target folder unmounted: {root}")
@@ -378,35 +394,47 @@ class NASScanner:
         rt = self.cfg.runtime
         work_cache_dir = self._work_cache_dir or self.cfg.resolve_path(rt["work_cache_dir"])
         thumbs_dir = self._thumbs_dir or self.cfg.resolve_path(rt["thumbs_dir"])
+        governor, cache_writer = get_shared_governor_and_writer(rt)
 
-        seen_paths: set[str] = set()
+        work_max_edge = int(rt.get("work_max_edge", 1280))
+        long_ratio_thresh = float(rt.get("long_image_ratio_thresh", 2.2))
+        long_min_short = int(rt.get("long_image_min_short_edge", 720))
+        thumb_max_edge = int(rt.get("thumb_max_edge", 384))
+        webp_quality = int(rt.get("webp_quality", 82))
+
+        seen_paths: set[str] = {str(fp) for fp in files}
         unchanged = 0
         dedup_reused = 0
         newly_queued = 0
         live_paired = 0
         errors = 0
 
-        total_files = len(files)
-        for idx, fpath in enumerate(files, start=1):
+        def _shard_lock_for(pid: str) -> threading.Lock:
+            try:
+                idx = int(pid[:2], 16) & 63
+            except ValueError:
+                idx = hash(pid) & 63
+            return self._pid_shard_locks[idx]
+
+        def _process_single_file(
+            fpath: Path,
+        ) -> tuple[str, int, str, dict[str, Any] | None, PreparedImages | None]:
             if should_cancel and should_cancel():
                 raise ScanCancelledError("Scan cancelled by user")
             abs_str = str(fpath)
             if require_mounted_folder and not self.db.is_path_under_mounted_folders(abs_str):
                 raise ScanCancelledError(f"Folder removed during scan: {root}")
 
-            seen_paths.add(abs_str)
-            if on_progress and (idx % 5 == 0 or idx == total_files):
-                on_progress(idx, total_files)
+            existing_file: dict[str, Any] | None = None
+            prev_pid = ""
             try:
                 st = fpath.stat()
                 live_vid = find_live_photo_video(fpath)
-                if live_vid:
-                    live_paired += 1
+                live_cnt = 1 if live_vid else 0
 
                 existing_file = self.db.get_file_record(abs_str)
                 if existing_file and existing_file.get("is_ignored"):
-                    unchanged += 1
-                    continue
+                    return ("unchanged", live_cnt, "", None, None)
 
                 prev_pid = str(existing_file["photo_id"]) if existing_file else ""
                 was_unscanned = is_unscanned_photo_id(prev_pid)
@@ -428,19 +456,98 @@ class NASScanner:
                             live_video_path=live_vid,
                             require_mounted_folder=require_mounted_folder,
                         )
-                    unchanged += 1
-                    continue
+                    return ("unchanged", live_cnt, prev_pid, None, None)
 
-                photo_id = compute_blake3(fpath)
+                # Single-pass file read into memory: feeds blake3 (GIL-free), EXIF, AND NVJPG+VIC decoder!
+                raw_bytes = fpath.read_bytes()
+                if should_cancel and should_cancel():
+                    raise ScanCancelledError("Scan cancelled during file read")
+
+                photo_id = blake3.blake3(raw_bytes).hexdigest()
                 if should_cancel and should_cancel():
                     raise ScanCancelledError("Scan cancelled during hashing")
 
-                existing_photo = self.db.get_photo(photo_id)
-                if (
-                    existing_photo
-                    and existing_photo.get("work_img_path")
-                    and Path(existing_photo["work_img_path"]).exists()
-                ):
+                shard_lk = _shard_lock_for(photo_id)
+                with shard_lk:
+                    existing_photo = self.db.get_photo(photo_id)
+                    existing_work = existing_photo.get("work_img_path") if existing_photo else None
+                    has_ready_cache = bool(
+                        existing_work
+                        and (Path(existing_work).exists() or cache_writer.is_pending(existing_work))
+                    )
+                    if existing_photo and has_ready_cache:
+                        if was_unscanned:
+                            already_indexed = self.db.promote_unscanned_photo(
+                                old_photo_id=prev_pid,
+                                new_photo_id=photo_id,
+                                file_path=abs_str,
+                                file_size=st.st_size,
+                                mtime=st.st_mtime,
+                                folder_hint=fpath.parent.name,
+                                filename=fpath.name,
+                                live_video_path=live_vid,
+                                require_mounted_folder=require_mounted_folder,
+                            )
+                        else:
+                            already_indexed = self.db.upsert_photo_and_file(
+                                photo_id=photo_id,
+                                file_path=abs_str,
+                                file_size=st.st_size,
+                                mtime=st.st_mtime,
+                                folder_hint=fpath.parent.name,
+                                filename=fpath.name,
+                                live_video_path=live_vid,
+                                require_mounted_folder=require_mounted_folder,
+                            )
+                        if already_indexed:
+                            return ("dedup_reused", live_cnt, photo_id, None, None)
+                        p_row = {
+                            "photo_id": photo_id,
+                            "width": existing_photo.get("width"),
+                            "height": existing_photo.get("height"),
+                            "aspect_ratio": existing_photo.get("aspect_ratio"),
+                            "mime_type": existing_photo.get("mime_type"),
+                            "taken_at": existing_photo.get("taken_at"),
+                            "gps_lat": existing_photo.get("gps_lat"),
+                            "gps_lon": existing_photo.get("gps_lon"),
+                            "has_camera_exif": existing_photo.get("has_camera_exif", 0),
+                            "exif_json": existing_photo.get("exif_json"),
+                            "trip_id": existing_photo.get("trip_id"),
+                            "work_img_path": existing_work,
+                            "upper_img_path": existing_photo.get("upper_img_path"),
+                            "mid_img_path": existing_photo.get("mid_img_path"),
+                            "thumb_path": existing_photo.get("thumb_path"),
+                            "is_long_image": existing_photo.get("is_long_image", 0),
+                            "status": existing_photo.get("status", "pending"),
+                            "folder_hints": fpath.parent.name,
+                            "filenames": fpath.name,
+                        }
+                        return ("newly_queued", live_cnt, photo_id, p_row, None)
+
+                # Decode & downscale outside shard lock so all worker threads + 2x NVJPG + VIC run in parallel!
+                exif_meta = extract_exif_metadata_from_bytes(raw_bytes, fpath, mtime=st.st_mtime)
+                prepared = prepare_cached_images(
+                    photo_id=photo_id,
+                    file_path=fpath,
+                    work_cache_dir=work_cache_dir,
+                    thumbs_dir=thumbs_dir,
+                    work_max_edge=work_max_edge,
+                    long_image_ratio_thresh=long_ratio_thresh,
+                    long_image_min_short_edge=long_min_short,
+                    thumb_max_edge=thumb_max_edge,
+                    webp_quality=webp_quality,
+                    raw_bytes=raw_bytes,
+                    exif_orientation=int(exif_meta.get("orientation", 1)),
+                    async_cache_write=True,
+                    retain_work_rgb=retain_work_rgb,
+                    runtime_cfg=rt,
+                )
+                del raw_bytes
+
+                if should_cancel and should_cancel():
+                    raise ScanCancelledError("Scan cancelled during preprocessing")
+
+                with shard_lk:
                     if was_unscanned:
                         already_indexed = self.db.promote_unscanned_photo(
                             old_photo_id=prev_pid,
@@ -451,6 +558,19 @@ class NASScanner:
                             folder_hint=fpath.parent.name,
                             filename=fpath.name,
                             live_video_path=live_vid,
+                            width=prepared.orig_width,
+                            height=prepared.orig_height,
+                            mime_type=prepared.mime_type,
+                            taken_at=exif_meta["taken_at"],
+                            gps_lat=exif_meta["gps_lat"],
+                            gps_lon=exif_meta["gps_lon"],
+                            has_camera_exif=exif_meta["has_camera_exif"],
+                            exif_dict=exif_meta,
+                            work_img_path=prepared.work_img_path,
+                            upper_img_path=prepared.upper_img_path,
+                            mid_img_path=prepared.mid_img_path,
+                            thumb_path=prepared.thumb_path,
+                            is_long_image=prepared.is_long_image,
                             require_mounted_folder=require_mounted_folder,
                         )
                     else:
@@ -462,89 +582,56 @@ class NASScanner:
                             folder_hint=fpath.parent.name,
                             filename=fpath.name,
                             live_video_path=live_vid,
+                            width=prepared.orig_width,
+                            height=prepared.orig_height,
+                            mime_type=prepared.mime_type,
+                            taken_at=exif_meta["taken_at"],
+                            gps_lat=exif_meta["gps_lat"],
+                            gps_lon=exif_meta["gps_lon"],
+                            has_camera_exif=exif_meta["has_camera_exif"],
+                            exif_dict=exif_meta,
+                            work_img_path=prepared.work_img_path,
+                            upper_img_path=prepared.upper_img_path,
+                            mid_img_path=prepared.mid_img_path,
+                            thumb_path=prepared.thumb_path,
+                            is_long_image=prepared.is_long_image,
                             require_mounted_folder=require_mounted_folder,
                         )
-                    if already_indexed:
-                        dedup_reused += 1
-                    else:
-                        newly_queued += 1
-                    continue
 
-                exif_meta = extract_exif_metadata(fpath)
-                prepared = prepare_cached_images(
-                    photo_id=photo_id,
-                    file_path=fpath,
-                    work_cache_dir=work_cache_dir,
-                    thumbs_dir=thumbs_dir,
-                    work_max_edge=int(rt.get("work_max_edge", 1280)),
-                    long_image_ratio_thresh=float(rt.get("long_image_ratio_thresh", 2.2)),
-                    long_image_min_short_edge=int(rt.get("long_image_min_short_edge", 720)),
-                    thumb_max_edge=int(rt.get("thumb_max_edge", 384)),
-                    webp_quality=int(rt.get("webp_quality", 82)),
-                )
-
-                if should_cancel and should_cancel():
-                    raise ScanCancelledError("Scan cancelled during preprocessing")
-
-                if was_unscanned:
-                    already_indexed = self.db.promote_unscanned_photo(
-                        old_photo_id=prev_pid,
-                        new_photo_id=photo_id,
-                        file_path=abs_str,
-                        file_size=st.st_size,
-                        mtime=st.st_mtime,
-                        folder_hint=fpath.parent.name,
-                        filename=fpath.name,
-                        live_video_path=live_vid,
-                        width=prepared.orig_width,
-                        height=prepared.orig_height,
-                        mime_type=prepared.mime_type,
-                        taken_at=exif_meta["taken_at"],
-                        gps_lat=exif_meta["gps_lat"],
-                        gps_lon=exif_meta["gps_lon"],
-                        has_camera_exif=exif_meta["has_camera_exif"],
-                        exif_dict=exif_meta,
-                        work_img_path=prepared.work_img_path,
-                        upper_img_path=prepared.upper_img_path,
-                        mid_img_path=prepared.mid_img_path,
-                        thumb_path=prepared.thumb_path,
-                        is_long_image=prepared.is_long_image,
-                        require_mounted_folder=require_mounted_folder,
-                    )
-                else:
-                    already_indexed = self.db.upsert_photo_and_file(
-                        photo_id=photo_id,
-                        file_path=abs_str,
-                        file_size=st.st_size,
-                        mtime=st.st_mtime,
-                        folder_hint=fpath.parent.name,
-                        filename=fpath.name,
-                        live_video_path=live_vid,
-                        width=prepared.orig_width,
-                        height=prepared.orig_height,
-                        mime_type=prepared.mime_type,
-                        taken_at=exif_meta["taken_at"],
-                        gps_lat=exif_meta["gps_lat"],
-                        gps_lon=exif_meta["gps_lon"],
-                        has_camera_exif=exif_meta["has_camera_exif"],
-                        exif_dict=exif_meta,
-                        work_img_path=prepared.work_img_path,
-                        upper_img_path=prepared.upper_img_path,
-                        mid_img_path=prepared.mid_img_path,
-                        thumb_path=prepared.thumb_path,
-                        is_long_image=prepared.is_long_image,
-                        require_mounted_folder=require_mounted_folder,
-                    )
                 if already_indexed:
-                    dedup_reused += 1
-                else:
-                    newly_queued += 1
-                time.sleep(0.002)
+                    return ("dedup_reused", live_cnt, photo_id, None, None)
+
+                aspect = round(prepared.orig_height / max(1, prepared.orig_width), 4)
+                p_row = {
+                    "photo_id": photo_id,
+                    "width": prepared.orig_width,
+                    "height": prepared.orig_height,
+                    "aspect_ratio": aspect,
+                    "mime_type": prepared.mime_type,
+                    "taken_at": exif_meta["taken_at"],
+                    "gps_lat": exif_meta["gps_lat"],
+                    "gps_lon": exif_meta["gps_lon"],
+                    "has_camera_exif": int(bool(exif_meta["has_camera_exif"])),
+                    "exif_json": json.dumps(exif_meta, ensure_ascii=False),
+                    "trip_id": None,
+                    "work_img_path": prepared.work_img_path,
+                    "upper_img_path": prepared.upper_img_path,
+                    "mid_img_path": prepared.mid_img_path,
+                    "thumb_path": prepared.thumb_path,
+                    "is_long_image": int(prepared.is_long_image),
+                    "status": "pending",
+                    "folder_hints": fpath.parent.name,
+                    "filenames": fpath.name,
+                }
+                return ("newly_queued", live_cnt, photo_id, p_row, prepared)
             except ScanCancelledError:
                 raise
             except Exception as exc:
-                errors += 1
-                fallback_id = prev_pid if (existing_file and prev_pid) else f"err_{blake3.blake3(abs_str.encode('utf-8')).hexdigest()[:24]}"
+                fallback_id = (
+                    prev_pid
+                    if (existing_file and prev_pid)
+                    else f"err_{blake3.blake3(abs_str.encode('utf-8')).hexdigest()[:24]}"
+                )
                 if not require_mounted_folder or self.db.is_path_under_mounted_folders(abs_str):
                     self.db.upsert_photo_and_file(
                         photo_id=fallback_id,
@@ -556,6 +643,74 @@ class NASScanner:
                         require_mounted_folder=require_mounted_folder,
                     )
                     self.db.mark_photo_status(fallback_id, "error", str(exc))
+                return ("error", 0, fallback_id, None, None)
+
+        total_files = len(files)
+        if on_total_discovered is not None:
+            on_total_discovered(total_files)
+        decode_workers = governor.plan.decode_workers
+        max_inflight = max(decode_workers * 2, governor.plan.inflight_queue_size)
+
+        if total_files > 0:
+            with ThreadPoolExecutor(
+                max_workers=decode_workers,
+                thread_name_prefix="pass1-decode",
+                initializer=governor.init_worker_thread,
+            ) as pool:
+                inflight: deque[Future[tuple[str, int, str, dict[str, Any] | None, PreparedImages | None]]] = deque()
+                file_iter = iter(files)
+                exhausted = False
+                completed_cnt = 0
+
+                def _fill_window() -> None:
+                    nonlocal exhausted
+                    while not exhausted and len(inflight) < max_inflight:
+                        if should_cancel and should_cancel():
+                            exhausted = True
+                            break
+                        try:
+                            nxt = next(file_iter)
+                        except StopIteration:
+                            exhausted = True
+                            break
+                        inflight.append(pool.submit(_process_single_file, nxt))
+
+                try:
+                    _fill_window()
+                    while inflight:
+                        if should_cancel and should_cancel():
+                            raise ScanCancelledError("Scan cancelled by user")
+                        fut = inflight.popleft()
+                        kind, lv_cnt, settled_pid, p_row, prep = fut.result()
+                        completed_cnt += 1
+                        live_paired += lv_cnt
+                        if kind == "unchanged":
+                            unchanged += 1
+                            if on_file_settled is not None:
+                                on_file_settled(kind, settled_pid)
+                        elif kind == "dedup_reused":
+                            dedup_reused += 1
+                            if on_file_settled is not None:
+                                on_file_settled(kind, settled_pid)
+                        elif kind == "newly_queued":
+                            newly_queued += 1
+                            if on_photo_prepared is not None and p_row is not None:
+                                on_photo_prepared(p_row, prep)
+                        elif kind == "error":
+                            errors += 1
+                            if on_file_settled is not None:
+                                on_file_settled(kind, settled_pid)
+
+                        if on_progress and (completed_cnt % 5 == 0 or completed_cnt == total_files):
+                            on_progress(completed_cnt, total_files)
+                        _fill_window()
+                except ScanCancelledError:
+                    for pending_f in inflight:
+                        pending_f.cancel()
+                    raise
+
+        if flush_cache_on_exit:
+            cache_writer.flush()
 
         reconcile_res = self.db.reconcile_missing_files(
             str(root), seen_paths, abort_drop_ratio=float(rt.get("nas_drop_abort_ratio", 0.50))
@@ -563,7 +718,7 @@ class NASScanner:
 
         return ScanSummary(
             root_path=str(root),
-            discovered_files=len(files),
+            discovered_files=total_files,
             unchanged_skipped=unchanged,
             dedup_reused_without_gpu=dedup_reused,
             newly_queued_for_gpu=newly_queued,

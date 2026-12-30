@@ -160,8 +160,18 @@ class SCRFDProvider(FaceProvider):
         return True, "ok"
 
     def detect(self, image: Image.Image, gate1_cfg: dict[str, Any]) -> FaceDetectionSignal:
+        rgb = np.asarray(image.convert("RGB") if image.mode != "RGB" else image, dtype=np.uint8)
+        return self.detect_rgb(rgb, gate1_cfg)
+
+    def detect_rgb(
+        self,
+        rgb: np.ndarray,
+        gate1_cfg: dict[str, Any],
+        *,
+        use_cuda_preprocess: bool = True,
+    ) -> FaceDetectionSignal:
         sess = self._get_session()
-        rgb = np.asarray(image.convert("RGB"))
+        rgb = np.ascontiguousarray(rgb, dtype=np.uint8)
         img_h, img_w = rgb.shape[:2]
         s = self.input_size
 
@@ -175,16 +185,45 @@ class SCRFDProvider(FaceProvider):
             new_h = max(1, int(round(new_w * im_ratio)))
         det_scale = float(new_h) / float(img_h)
 
-        resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        det_img = np.zeros((s, s, 3), dtype=np.uint8)
-        det_img[:new_h, :new_w, :] = resized
-
-        # SCRFD expects RGB normalized as (pixel - 127.5) / 128.0 in NCHW
-        blob = (det_img.astype(np.float32) - 127.5) / 128.0
-        blob = np.transpose(blob, (2, 0, 1))[None, ...]  # (1, 3, S, S)
-
         inp_name = sess.input_names[0]
-        raw_outs = sess.run({inp_name: np.ascontiguousarray(blob)})
+        raw_outs: dict[str, np.ndarray] | None = None
+
+        if use_cuda_preprocess and sess.is_tensorrt:
+            from src.core.hw_accel import get_native_accel
+            from src.providers.trt_runner import get_shared_cuda
+
+            cuda = get_shared_cuda()
+            native = get_native_accel()
+            if cuda.stage_rgb_for_preprocess(rgb):
+                crops = np.array([[0.0, 0.0, float(img_w), float(img_h)]], dtype=np.float32)
+                rects = np.array([[0, 0, new_w, new_h]], dtype=np.int32)
+                inv_128 = 1.0 / 128.0
+                raw_outs = sess.run_device_populated(
+                    inp_name,
+                    (1, 3, s, s),
+                    lambda d_ptr, is_fp16, stream_h: native.cuda_crop_resize_norm_to_device(
+                        crops_xyxy=crops,
+                        dst_rects_xywh=rects,
+                        dst_w=s,
+                        dst_h=s,
+                        pad_u8=0,
+                        swap_rb=False,
+                        inv_scale=1.0,
+                        mean=(127.5, 127.5, 127.5),
+                        inv_std=(inv_128, inv_128, inv_128),
+                        dst_device_ptr=d_ptr,
+                        out_is_fp16=is_fp16,
+                        stream_handle=stream_h,
+                    ),
+                )
+
+        if raw_outs is None:
+            resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+            det_img = np.zeros((s, s, 3), dtype=np.uint8)
+            det_img[:new_h, :new_w, :] = resized
+            blob = (det_img.astype(np.float32) - 127.5) / 128.0
+            blob = np.transpose(blob, (2, 0, 1))[None, ...]  # (1, 3, S, S)
+            raw_outs = sess.run({inp_name: np.ascontiguousarray(blob)})
 
         # Group outputs by last dimension (1=score, 4=bbox, 10=landmarks) and sort by row count descending (80x80 -> 40x40 -> 20x20)
         score_map: dict[int, np.ndarray] = {}

@@ -204,6 +204,7 @@ class PhotoDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self._write_lock = threading.RLock()
         self._init_schema()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -219,13 +220,14 @@ class PhotoDatabase:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_conn()
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
     def _init_schema(self) -> None:
         with self.transaction() as conn:
@@ -1063,7 +1065,8 @@ class PhotoDatabase:
     def list_all_photos_metadata(self, folder_prefix: str | None = None) -> list[dict[str, Any]]:
         conn = self._get_conn()
         if folder_prefix:
-            pfx = str(Path(folder_prefix).resolve()).rstrip("/")
+            raw_pfx = str(folder_prefix).strip()
+            pfx = (os.path.abspath(raw_pfx) if "/gvfs" in raw_pfx else str(Path(raw_pfx).resolve())).rstrip("/")
             rows = conn.execute(
                 """
                 SELECT p.*,

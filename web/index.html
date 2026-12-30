@@ -4,12 +4,12 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NAS Photo Studio · 智能本地图库</title>
-  <link rel="icon" href="/favicon.ico?v=apple_hig_v17" sizes="any" />
-  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png?v=apple_hig_v17" />
-  <link rel="icon" type="image/png" sizes="192x192" href="/assets/app-icon-192.png?v=apple_hig_v17" />
-  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=apple_hig_v17" />
-  <link rel="manifest" href="/assets/site.webmanifest?v=apple_hig_v17" />
-  <link rel="stylesheet" href="/css/style.css?v=apple_hig_v17" />
+  <link rel="icon" href="/favicon.ico?v=apple_hig_v19" sizes="any" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png?v=apple_hig_v19" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/assets/app-icon-192.png?v=apple_hig_v19" />
+  <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=apple_hig_v19" />
+  <link rel="manifest" href="/assets/site.webmanifest?v=apple_hig_v19" />
+  <link rel="stylesheet" href="/css/style.css?v=apple_hig_v19" />
 </head>
 <body>
   <!-- Apple macOS 柔和环境光层（仅衬托悬浮玻璃导航与工具栏，零动态模糊开销） -->
@@ -21,7 +21,7 @@
     <!-- 左侧悬浮液态玻璃侧边栏 -->
     <aside class="sidebar glass-panel-3d" id="sidebar" aria-label="图库导航">
       <div class="brand-header">
-        <div class="brand-logo" aria-hidden="true"><img class="brand-logo-img" src="/assets/app-icon-192.png?v=apple_hig_v17" alt="" /></div>
+        <div class="brand-logo" data-icon="brandPinwheel" aria-hidden="true"><img class="brand-logo-img" src="/assets/app-icon-192.png?v=apple_hig_v19" alt="" /></div>
         <div class="brand-titles">
           <h1>Photo Studio</h1>
           <span>智能本地图库</span>
@@ -565,25 +565,31 @@
           </button>
         </div>
         <div class="lb-toolbar">
-          <button class="lb-icon-btn" id="lb-zoom-out" type="button" title="缩小" aria-label="缩小" data-icon="minus" data-icon-size="14"></button>
-          <span class="lb-zoom-text" id="lb-zoom-text">100%</span>
-          <button class="lb-icon-btn" id="lb-zoom-in" type="button" title="放大" aria-label="放大" data-icon="plus" data-icon-size="14"></button>
-          <button class="lb-icon-btn" id="lb-zoom-reset" type="button" title="适应窗口">适应</button>
-          <button class="lb-icon-btn" id="lb-vlm-one" type="button" title="调用 VLM 慢系统深度识别此照片" aria-label="VLM 深度识别" data-icon="bot" data-icon-size="14"></button>
-          <button class="lb-icon-btn" id="lb-reanalyze-one" type="button" title="重新分析" aria-label="重新分析" data-icon="refresh" data-icon-size="14"></button>
-          <button class="lb-icon-btn lb-trash-btn" id="lb-delete-one" type="button" title="移入回收站" aria-label="移入回收站" data-icon="trash" data-icon-size="14"></button>
-          <button class="lb-icon-btn active" id="lb-toggle-info" type="button" title="切换详情栏" aria-label="切换详情栏" data-icon="info" data-icon-size="15"></button>
-          <button class="lb-icon-btn lb-close-btn" id="lb-close" type="button" title="关闭 (Esc)" aria-label="关闭预览" data-icon="close" data-icon-size="15"></button>
+          <div class="lb-tool-group" role="group" aria-label="缩放控制">
+            <button class="lb-icon-btn" id="lb-zoom-out" type="button" title="缩小" aria-label="缩小" data-icon="minus" data-icon-size="16"></button>
+            <span class="lb-zoom-text" id="lb-zoom-text">100%</span>
+            <button class="lb-icon-btn" id="lb-zoom-in" type="button" title="放大" aria-label="放大" data-icon="plus" data-icon-size="16"></button>
+            <button class="lb-icon-btn lb-text-btn" id="lb-zoom-reset" type="button" title="适应窗口">适应</button>
+          </div>
+          <div class="lb-tool-divider" aria-hidden="true"></div>
+          <div class="lb-tool-group" role="group" aria-label="识别与整理">
+            <button class="lb-icon-btn" id="lb-vlm-one" type="button" title="调用 VLM 慢系统深度识别此照片" aria-label="VLM 深度识别" data-icon="bot" data-icon-size="16"></button>
+            <button class="lb-icon-btn" id="lb-reanalyze-one" type="button" title="重新分析" aria-label="重新分析" data-icon="refresh" data-icon-size="16"></button>
+            <button class="lb-icon-btn lb-trash-btn" id="lb-delete-one" type="button" title="移入回收站" aria-label="移入回收站" data-icon="trash" data-icon-size="16"></button>
+          </div>
+          <div class="lb-tool-divider" aria-hidden="true"></div>
+          <button class="lb-icon-btn active" id="lb-toggle-info" type="button" title="切换详情栏" aria-label="切换详情栏" data-icon="info" data-icon-size="16"></button>
+          <button class="lb-icon-btn lb-close-btn" id="lb-close" type="button" title="关闭 (Esc)" aria-label="关闭预览" data-icon="close" data-icon-size="16"></button>
         </div>
       </div>
 
       <div class="lightbox-stage" id="lightbox-stage">
-        <button class="lb-nav lb-prev" id="lb-prev" type="button" title="上一张 (←)" aria-label="上一张" data-icon="chevronLeft" data-icon-size="24"></button>
+        <button class="lb-nav lb-prev" id="lb-prev" type="button" title="上一张 (←)" aria-label="上一张" data-icon="chevronLeft" data-icon-size="22"></button>
         <div class="lb-media-wrap" id="lb-media-wrap">
           <img id="lb-image" alt="预览" draggable="false" decoding="async" />
           <video id="lb-live-video" class="hidden" playsinline preload="metadata"></video>
         </div>
-        <button class="lb-nav lb-next" id="lb-next" type="button" title="下一张 (→)" aria-label="下一张" data-icon="chevronRight" data-icon-size="24"></button>
+        <button class="lb-nav lb-next" id="lb-next" type="button" title="下一张 (→)" aria-label="下一张" data-icon="chevronRight" data-icon-size="22"></button>
       </div>
     </div>
 
@@ -899,6 +905,10 @@
                 <span class="metric-label">统一内存余量</span>
                 <strong id="metric-memory">—</strong>
               </div>
+              <div class="metric-item">
+                <span class="metric-label">硬件加速与线程保护</span>
+                <strong id="metric-hw-accel">检测中…</strong>
+              </div>
             </div>
 
             <div class="step-label" style="margin-top: 14px;">无感模型热切换（后台构建影子索引，完成后自动切换）</div>
@@ -1014,7 +1024,7 @@
     <div class="auth-card glass-panel-3d">
       <div class="auth-card-topbar">
         <div class="brand-header" style="padding:0;margin:0;border:none;">
-          <div class="brand-logo" aria-hidden="true"><img class="brand-logo-img" src="/assets/app-icon-192.png?v=apple_hig_v17" alt="" /></div>
+          <div class="brand-logo" data-icon="brandPinwheel" aria-hidden="true"><img class="brand-logo-img" src="/assets/app-icon-192.png?v=apple_hig_v19" alt="" /></div>
           <div class="brand-titles">
             <h1>Photo Studio</h1>
             <span>多用户独立本地智能图库</span>
@@ -1437,9 +1447,9 @@
   <!-- 轻提示 Toast -->
   <div class="toast-container" id="toast-container" role="status" aria-live="polite"></div>
 
-  <script src="/js/icons.js?v=apple_hig_v16"></script>
-  <script src="/js/photo_map.js?v=apple_hig_v16"></script>
-  <script src="/js/auth_ui.js?v=apple_hig_v16"></script>
-  <script src="/js/app.js?v=apple_hig_v16"></script>
+  <script src="/js/icons.js?v=apple_hig_v19"></script>
+  <script src="/js/photo_map.js?v=apple_hig_v19"></script>
+  <script src="/js/auth_ui.js?v=apple_hig_v19"></script>
+  <script src="/js/app.js?v=apple_hig_v19"></script>
 </body>
 </html>
