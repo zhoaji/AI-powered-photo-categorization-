@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="NAS Photo Studio Hero Banner">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b1020"/>
+      <stop offset="50%" stop-color="#111936"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <radialGradient id="glow1" cx="18%" cy="28%" r="48%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow2" cx="85%" cy="22%" r="45%">
+      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.26"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow3" cx="72%" cy="88%" r="42%">
+      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="55%" stop-color="#e0f2fe"/>
+      <stop offset="100%" stop-color="#c4b5fd"/>
+    </linearGradient>
+    <linearGradient id="cardBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.07" stroke-width="1"/>
+    </pattern>
+    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#020617" flood-opacity="0.55"/>
+    </filter>
+    <clipPath id="outerClip">
+      <rect width="1280" height="420" rx="28"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#outerClip)">
+    <!-- Background -->
+    <rect width="1280" height="420" fill="url(#bg)"/>
+    <rect width="1280" height="420" fill="url(#grid)"/>
+    <rect width="1280" height="420" fill="url(#glow1)"/>
+    <rect width="1280" height="420" fill="url(#glow2)"/>
+    <rect width="1280" height="420" fill="url(#glow3)"/>
+
+    <!-- Subtle decorative rings on the right -->
+    <g transform="translate(1070, 210)" opacity="0.9">
+      <circle r="150" fill="none" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="1.5" stroke-dasharray="6 8"/>
+      <circle r="112" fill="none" stroke="#a855f7" stroke-opacity="0.2" stroke-width="1.5"/>
+      <circle r="76" fill="#0f172a" fill-opacity="0.55" stroke="url(#cardBorder)" stroke-width="1.5"/>
+
+      <!-- Mini Floating Metric Cards -->
+      <g transform="translate(-140, -108)" filter="url(#softShadow)">
+        <rect width="166" height="58" rx="14" fill="#1e293b" fill-opacity="0.88" stroke="url(#cardBorder)" stroke-width="1"/>
+        <text x="16" y="24" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94a3b8" font-weight="600">硬件预处理流水线</text>
+        <text x="16" y="44" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="15" fill="#38bdf8" font-weight="700">NVJPG · VIC · CUDA</text>
+      </g>
+
+      <g transform="translate(-26, 52)" filter="url(#softShadow)">
+        <rect width="174" height="58" rx="14" fill="#1e293b" fill-opacity="0.88" stroke="url(#cardBorder)" stroke-width="1"/>
+        <text x="16" y="24" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94a3b8" font-weight="600">视觉语义推理引擎</text>
+        <text x="16" y="44" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="15" fill="#c084fc" font-weight="700">SigLIP 2 · TRT FP16</text>
+      </g>
+
+      <g transform="translate(-156, 4)" filter="url(#softShadow)">
+        <rect width="124" height="54" rx="14" fill="#1e293b" fill-opacity="0.88" stroke="url(#cardBorder)" stroke-width="1"/>
+        <text x="14" y="22" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94a3b8" font-weight="600">数据隐私边界</text>
+        <text x="14" y="42" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" fill="#34d399" font-weight="700">100% 本地隔离</text>
+      </g>
+
+      <!-- Center badge icon -->
+      <circle r="30" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.5"/>
+      <text x="0" y="7" text-anchor="middle" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="18" font-weight="800" fill="#f8fafc">10</text>
+      <text x="0" y="22" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="9" font-weight="600" fill="#94a3b8">多标签</text>
+    </g>
+
+    <!-- App Icon (Apple-inspired pinwheel style matching web/assets/app-icon.png) -->
+    <g transform="translate(76, 86)" filter="url(#softShadow)">
+      <rect width="92" height="92" rx="22" fill="#f8fafc"/>
+      <rect width="92" height="92" rx="22" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+      <g transform="translate(46, 46)" opacity="0.9">
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#f59e0b"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#facc15" transform="rotate(45)"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#22c55e" transform="rotate(90)"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#06b6d4" transform="rotate(135)"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#2563eb" transform="rotate(180)"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#6366f1" transform="rotate(225)"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#a855f7" transform="rotate(270)"/>
+        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#f43f5e" transform="rotate(315)"/>
+        <circle r="7" fill="#f8fafc"/>
+      </g>
+    </g>
+
+    <!-- Title & Subtitle -->
+    <text x="190" y="128" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="46" font-weight="800" fill="url(#titleGrad)" letter-spacing="-0.8">NAS Photo Studio</text>
+    <text x="192" y="162" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="600" fill="#93c5fd" letter-spacing="0.4">AI-Powered Local Photo Categorization &amp; Semantic Search</text>
+
+    <!-- Value Prop -->
+    <text x="76" y="232" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="600" fill="#e2e8f0">面向 NAS 海量相册的极速、全本地、隐私优先智能分类工作台</text>
+    <text x="76" y="264" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#94a3b8">原生适配 NVIDIA Jetson Orin 16GB 统一内存 · 零云端上传 · 原图只读保护 · 多用户物理级隔离</text>
+
+    <!-- 3 Feature Pills -->
+    <g transform="translate(76, 304)">
+      <rect width="194" height="44" rx="22" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="97" y="27" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">⚡ 极速扫描 · 硬件加速</text>
+    </g>
+    <g transform="translate(284, 304)">
+      <rect width="194" height="44" rx="22" fill="#a855f7" fill-opacity="0.16" stroke="#c084fc" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="97" y="27" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#d8b4fe">🧠 本地模型 · 解耦热换</text>
+    </g>
+    <g transform="translate(492, 304)">
+      <rect width="194" height="44" rx="22" fill="#10b981" fill-opacity="0.16" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2"/>
+      <text x="97" y="27" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#6ee7b7">🔒 强隐私 · 物理隔离</text>
+    </g>
+
+    <!-- Bottom Tech Strip -->
+    <text x="76" y="384" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">FastAPI  ·  TensorRT 10.3 FP16  ·  SigLIP 2  ·  SCRFD-10G  ·  SFace  ·  PP-OCRv4  ·  LanceDB  ·  SQLite WAL</text>
+  </g>
+  <rect x="1" y="1" width="1278" height="418" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.5"/>
+</svg>

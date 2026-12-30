@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 296" width="1280" height="296" role="img" aria-label="三大核心特色：极速扫描、全本地模型部署、隐私安全">
+  <defs>
+    <linearGradient id="c1Bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0c1a2e"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="c2Bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1b1230"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+    <linearGradient id="c3Bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#09211b"/>
+      <stop offset="100%" stop-color="#0f172a"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Card 1: Fast Scanning -->
+  <g transform="translate(8, 12)">
+    <rect width="408" height="272" rx="20" fill="url(#c1Bg)" stroke="#38bdf8" stroke-opacity="0.38" stroke-width="1.5"/>
+    <rect x="24" y="24" width="46" height="46" rx="12" fill="#0ea5e9" fill-opacity="0.18" stroke="#38bdf8" stroke-opacity="0.45"/>
+    <path d="M51 35 L39 50 H47 L45 60 L57 45 H49 Z" fill="#38bdf8"/>
+    <text x="84" y="45" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="800" fill="#f8fafc">极速扫描与硬件加速</text>
+    <text x="84" y="65" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" fill="#7dd3fc">NVJPG · VIC · CUDA · BLAKE3</text>
+
+    <g transform="translate(24, 98)" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" fill="#cbd5e1">
+      <circle cx="6" cy="-4" r="3" fill="#38bdf8"/>
+      <text x="18" y="0">双核 NVJPG 硬件解码 + VIC 缩放/EXIF 旋转</text>
+      <circle cx="6" cy="28" r="3" fill="#38bdf8"/>
+      <text x="18" y="32">CUDA 抗锯齿多区域裁剪、缩放与归一化</text>
+      <circle cx="6" cy="60" r="3" fill="#38bdf8"/>
+      <text x="18" y="64">多线程解码流水线 + 预留 3 个系统响应核</text>
+      <circle cx="6" cy="92" r="3" fill="#38bdf8"/>
+      <text x="18" y="96">BLAKE3 内容哈希去重，移动/重复 0 GPU 重算</text>
+      <circle cx="6" cy="124" r="3" fill="#38bdf8"/>
+      <text x="18" y="128">SMB/FUSE 慢路径优化，跳过非图零 stat()</text>
+    </g>
+
+    <rect x="24" y="242" width="136" height="10" rx="5" fill="#0ea5e9" fill-opacity="0.22"/>
+    <rect x="24" y="242" width="112" height="10" rx="5" fill="#38bdf8"/>
+    <text x="172" y="251" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#7dd3fc" font-weight="600">断点续跑 · 掉线熔断保护</text>
+  </g>
+
+  <!-- Card 2: Local Model Deployment -->
+  <g transform="translate(436, 12)">
+    <rect width="408" height="272" rx="20" fill="url(#c2Bg)" stroke="#c084fc" stroke-opacity="0.38" stroke-width="1.5"/>
+    <rect x="24" y="24" width="46" height="46" rx="12" fill="#a855f7" fill-opacity="0.18" stroke="#c084fc" stroke-opacity="0.45"/>
+    <rect x="37" y="37" width="20" height="20" rx="4" fill="none" stroke="#c084fc" stroke-width="2"/>
+    <rect x="43" y="43" width="8" height="8" rx="1.5" fill="#c084fc"/>
+    <path d="M41 37 V33 M47 37 V33 M53 37 V33 M41 61 V57 M47 61 V57 M53 61 V57 M37 41 H33 M37 47 H33 M37 53 H33 M61 41 H57 M61 47 H57 M61 53 H57" stroke="#c084fc" stroke-width="1.8" stroke-linecap="round"/>
+    <text x="84" y="45" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="800" fill="#f8fafc">全本地模型部署</text>
+    <text x="84" y="65" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" fill="#d8b4fe">TensorRT 10.3 FP16 · Single CUDA Ctx</text>
+
+    <g transform="translate(24, 98)" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" fill="#cbd5e1">
+      <circle cx="6" cy="-4" r="3" fill="#c084fc"/>
+      <text x="18" y="0">SigLIP 2 主干（SO400M / Base）TRT FP16</text>
+      <circle cx="6" cy="28" r="3" fill="#c084fc"/>
+      <text x="18" y="32">SCRFD-10G + SFace + PP-OCRv4 共享显存</text>
+      <circle cx="6" cy="60" r="3" fill="#c084fc"/>
+      <text x="18" y="64">预计算 Prompt 后自动卸载 Text Tower 省内存</text>
+      <circle cx="6" cy="92" r="3" fill="#c084fc"/>
+      <text x="18" y="96">可选 VLM 快慢双系统，按需拉起用完即卸</text>
+      <circle cx="6" cy="124" r="3" fill="#c084fc"/>
+      <text x="18" y="128">模型完全解耦，影子重索引支持无损热切换</text>
+    </g>
+
+    <rect x="24" y="242" width="136" height="10" rx="5" fill="#a855f7" fill-opacity="0.22"/>
+    <rect x="24" y="242" width="96" height="10" rx="5" fill="#c084fc"/>
+    <text x="172" y="251" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#d8b4fe" font-weight="600">峰值 RSS 约 2.03 GiB (Orin)</text>
+  </g>
+
+  <!-- Card 3: Strong Privacy -->
+  <g transform="translate(864, 12)">
+    <rect width="408" height="272" rx="20" fill="url(#c3Bg)" stroke="#34d399" stroke-opacity="0.38" stroke-width="1.5"/>
+    <rect x="24" y="24" width="46" height="46" rx="12" fill="#10b981" fill-opacity="0.18" stroke="#34d399" stroke-opacity="0.45"/>
+    <path d="M47 34 L36 39 V47 C36 54 41 59 47 62 C53 59 58 54 58 47 V39 Z" fill="none" stroke="#34d399" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M43 47 L46 50 L52 44" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+    <text x="84" y="45" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="20" font-weight="800" fill="#f8fafc">强隐私与物理级隔离</text>
+    <text x="84" y="65" font-family="ui-monospace, SFMono-Regular, monospace" font-size="11.5" fill="#6ee7b7">Zero-Cloud · Read-Only · PathSandbox</text>
+
+    <g transform="translate(24, 98)" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" fill="#cbd5e1">
+      <circle cx="6" cy="-4" r="3" fill="#34d399"/>
+      <text x="18" y="0">照片/向量/人脸/逆地理全链路不出局域网</text>
+      <circle cx="6" cy="28" r="3" fill="#34d399"/>
+      <text x="18" y="32">NAS 原图只读挂载 (:ro)，绝不篡改原始文件</text>
+      <circle cx="6" cy="60" r="3" fill="#34d399"/>
+      <text x="18" y="64">每用户独立 SQLite / LanceDB / 缓存与私有目录</text>
+      <circle cx="6" cy="92" r="3" fill="#34d399"/>
+      <text x="18" y="96">PathSandbox 目录白名单 + HttpOnly 媒体鉴权</text>
+      <circle cx="6" cy="124" r="3" fill="#34d399"/>
+      <text x="18" y="128">离线恢复密钥与三重密码找回，无外网可用</text>
+    </g>
+
+    <rect x="24" y="242" width="136" height="10" rx="5" fill="#10b981" fill-opacity="0.22"/>
+    <rect x="24" y="242" width="136" height="10" rx="5" fill="#34d399"/>
+    <text x="172" y="251" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#6ee7b7" font-weight="600">0 云端依赖 · 0 隐私外传</text>
+  </g>
+</svg>
