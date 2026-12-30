@@ -24,8 +24,11 @@ if [[ ! -x "$PROJECT_DIR/.venv/bin/python" ]]; then
   exit 1
 fi
 
-if [[ ! -f "$PROJECT_DIR/src/native/liborin_hw_accel.so" && -x "$PROJECT_DIR/scripts/build_hw_accel.sh" ]]; then
-  echo "[INFO] 正在编译 Jetson Orin 专用硬件加速库 (双核 NVJPG + VIC + CUDA)..."
+if [[ -x "$PROJECT_DIR/scripts/build_hw_accel.sh" ]] && [[ ! -f "$PROJECT_DIR/src/native/liborin_hw_accel.so" \
+  || "$PROJECT_DIR/src/native/orin_nvjpg_vic.cpp" -nt "$PROJECT_DIR/src/native/liborin_hw_accel.so" \
+  || "$PROJECT_DIR/src/native/orin_cuda_kernels.cu" -nt "$PROJECT_DIR/src/native/liborin_hw_accel.so" \
+  || "$PROJECT_DIR/scripts/build_hw_accel.sh" -nt "$PROJECT_DIR/src/native/liborin_hw_accel.so" ]]; then
+  echo "[INFO] 正在编译/更新 Jetson Orin 专用硬件加速库 (双核 NVJPG + VIC + CUDA)..."
   "$PROJECT_DIR/scripts/build_hw_accel.sh"
 fi
 

@@ -353,6 +353,7 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
     app.state.ws_manager = ws_manager
     app.state.sandbox = sandbox
     if standalone_ws is not None:
+        app.state.standalone_ws = standalone_ws
         app.state.db = standalone_ws.db
         app.state.vectors = standalone_ws.vectors
         app.state.pipeline = standalone_ws.pipeline

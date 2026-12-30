@@ -106,9 +106,9 @@ class PhotoPipeline:
         vectors: VectorStore,
         registry: ModelRegistry,
         *,
-        work_cache_dir: Path | None = None,
-        thumbs_dir: Path | None = None,
-        probe_dir: Path | None = None,
+        work_cache_dir: str | Path | None = None,
+        thumbs_dir: str | Path | None = None,
+        probe_dir: str | Path | None = None,
         person_extractor: SFaceIdentityExtractor | None = None,
         gpu_infer_lock: threading.RLock | threading.Lock | None = None,
     ) -> None:
@@ -116,8 +116,16 @@ class PhotoPipeline:
         self.db = db
         self.vectors = vectors
         self.registry = registry
-        self.work_cache_dir = work_cache_dir or cfg.resolve_path(cfg.runtime["work_cache_dir"])
-        self.thumbs_dir = thumbs_dir or cfg.resolve_path(cfg.runtime["thumbs_dir"])
+        self.work_cache_dir = (
+            Path(work_cache_dir)
+            if work_cache_dir is not None
+            else cfg.resolve_path(cfg.runtime["work_cache_dir"])
+        )
+        self.thumbs_dir = (
+            Path(thumbs_dir)
+            if thumbs_dir is not None
+            else cfg.resolve_path(cfg.runtime["thumbs_dir"])
+        )
         self.work_cache_dir.mkdir(parents=True, exist_ok=True)
         self.thumbs_dir.mkdir(parents=True, exist_ok=True)
         self.scanner = NASScanner(
@@ -127,7 +135,7 @@ class PhotoPipeline:
             thumbs_dir=self.thumbs_dir,
         )
         self.calibrator = LinearProbeCalibrator(
-            probe_dir or cfg.resolve_path(cfg.runtime["models_dir"])
+            Path(probe_dir) if probe_dir is not None else cfg.resolve_path(cfg.runtime["models_dir"])
         )
         self.fusion = FusionEngine(cfg, calibrator=self.calibrator)
         self.person_extractor = person_extractor or SFaceIdentityExtractor(
