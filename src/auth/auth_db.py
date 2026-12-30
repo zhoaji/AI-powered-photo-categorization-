@@ -145,6 +145,9 @@ class AuthDatabase:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
+        self._write_lock = threading.RLock()
+        self._conns_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
         self._cache_lock = threading.Lock()
         # token_sha256 -> (expires_monotonic, user_public_dict, session_dict)
         self._session_cache: dict[str, tuple[float, dict[str, Any], dict[str, Any]]] = {}
@@ -167,17 +170,42 @@ class AuthDatabase:
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             self._local.conn = conn
+            with self._conns_lock:
+                self._conns.append(conn)
         return conn
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._get_conn()
-        try:
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
+        with self._write_lock:
+            conn = self._get_conn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+
+    def close(self) -> None:
+        """Close all thread-local auth SQLite connections and truncate WAL so -wal/-shm are cleanly removed."""
+        with self._write_lock:
+            with self._conns_lock:
+                conns = list(self._conns)
+                self._conns.clear()
+            self._local = threading.local()
+            for c in conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            if self.db_path.is_file():
+                try:
+                    ckpt = sqlite3.connect(str(self.db_path), timeout=5.0)
+                    try:
+                        ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    finally:
+                        ckpt.close()
+                except Exception:
+                    pass
 
     def _invalidate_cache(self, user_id: str | None = None) -> None:
         with self._cache_lock:

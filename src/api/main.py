@@ -10,6 +10,8 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
+import threading
 import time
 from typing import Any
 import uuid
@@ -75,7 +77,7 @@ from src.auth.security import LoginRateLimiter, send_smtp_otp_email
 from src.auth.workspace import UserWorkspace, UserWorkspaceManager
 from src.core.config import AppConfig, load_config
 from src.core.db import PhotoDatabase
-from src.core.hw_accel import get_hw_accel_status, wait_for_cached_file
+from src.core.hw_accel import get_hw_accel_status, get_shared_governor_and_writer, wait_for_cached_file
 from src.core.scanner import (
     EXTRA_IGNORED_DIRS,
     LIVE_COMPANION_VIDEO_EXTS,
@@ -247,6 +249,31 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI):
+        prev_sigterm: Any = None
+        prev_sigint: Any = None
+        installed_signals = False
+
+        if threading.current_thread() is threading.main_thread():
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            prev_sigint = signal.getsignal(signal.SIGINT)
+
+            def _handle_stop_signal(signum: int, frame: Any) -> None:
+                # Immediately notify running scans & open SSE streams BEFORE Uvicorn waits on background tasks (A1)
+                if standalone_ws is not None:
+                    standalone_ws.pipeline.request_shutdown()
+                if ws_manager is not None:
+                    ws_manager.request_shutdown_all()
+                orig = prev_sigterm if signum == signal.SIGTERM else prev_sigint
+                if callable(orig):
+                    orig(signum, frame)
+
+            try:
+                signal.signal(signal.SIGTERM, _handle_stop_signal)
+                signal.signal(signal.SIGINT, _handle_stop_signal)
+                installed_signals = True
+            except (ValueError, OSError):
+                installed_signals = False
+
         if not auth_enabled and standalone_ws is not None:
             try:
                 with standalone_ws.db.transaction() as conn:
@@ -256,7 +283,47 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 standalone_ws.pipeline.refresh_global_locations()
             except Exception:
                 pass
-        yield
+        try:
+            yield
+        finally:
+            if installed_signals:
+                try:
+                    if prev_sigterm is not None:
+                        signal.signal(signal.SIGTERM, prev_sigterm)
+                    if prev_sigint is not None:
+                        signal.signal(signal.SIGINT, prev_sigint)
+                except (ValueError, OSError):
+                    pass
+
+            # Ensure all pending WebP caches, LanceDB vectors, and SQLite WAL files flush & close cleanly (A1/A2/A5)
+            if standalone_ws is not None:
+                standalone_ws.pipeline.request_shutdown()
+            if ws_manager is not None:
+                ws_manager.request_shutdown_all()
+
+            try:
+                _, shared_writer = get_shared_governor_and_writer(app_cfg.runtime)
+                shared_writer.flush()
+            except Exception:
+                pass
+
+            if standalone_ws is not None:
+                try:
+                    standalone_ws.vectors.flush()
+                except Exception:
+                    pass
+                try:
+                    standalone_ws.db.close()
+                except Exception:
+                    pass
+
+            if ws_manager is not None:
+                ws_manager.close_all()
+            if auth_db is not None:
+                try:
+                    auth_db.close()
+                except Exception:
+                    pass
 
     app = FastAPI(
         title="Local NAS Photo Classifier & Multi-User Studio API",
@@ -915,11 +982,14 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         resolved_str = _verify_user_path_or_403(ctx, target)
         resolved = Path(resolved_str)
         ctx.ws.db.add_or_get_folder(str(resolved), resolved.name)
+        ctx.ws.pipeline.clear_path_cancellation(str(resolved))
+        if req.run_async:
+            job_id, is_new = ctx.ws.pipeline.register_or_reuse_scan_job(str(resolved))
+            if is_new:
+                bg.add_task(ctx.ws.pipeline.run_scan_and_classify, str(resolved), job_id)
+            return {"job_id": job_id, "status": "running", "deduplicated": not is_new}
         job_id = f"scan_{uuid.uuid4().hex[:10]}"
         ctx.ws.db.create_job(job_id, "scan", target_path=str(resolved))
-        if req.run_async:
-            bg.add_task(ctx.ws.pipeline.run_scan_and_classify, str(resolved), job_id)
-            return {"job_id": job_id, "status": "running"}
         return ctx.ws.pipeline.run_scan_and_classify(str(resolved), job_id)
 
     @app.get("/api/v1/jobs/{job_id}")
@@ -1550,6 +1620,36 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         saved_files = 0
         skipped_files = 0
         total_bytes = 0
+        upload_chunk_bytes = 1024 * 1024  # 1 MiB streaming buffer (B1: flat memory, non-blocking event loop)
+
+        def _finalize_atomic_upload(tmp_p: Path, dest_d: Path, base_stem: str, file_ext: str) -> Path:
+            """Atomically claim a collision-free final filename via hardlink + unlink (B2: never leaves partial files)."""
+            idx = 0
+            while True:
+                cand = dest_d / (f"{base_stem}{file_ext}" if idx == 0 else f"{base_stem}_{idx}{file_ext}")
+                try:
+                    os.link(tmp_p, cand)
+                    tmp_p.unlink(missing_ok=True)
+                    return cand
+                except FileExistsError:
+                    idx += 1
+                except OSError:
+                    # Fallback on filesystems without hardlinks (e.g. exFAT/SMB): atomic os.replace when non-existent
+                    if not cand.exists():
+                        os.replace(tmp_p, cand)
+                        return cand
+                    idx += 1
+
+        def _write_chunk_sync(fh: Any, buf: bytes) -> None:
+            fh.write(buf)
+
+        def _flush_and_close_sync(fh: Any) -> None:
+            fh.flush()
+            os.fsync(fh.fileno())
+            fh.close()
+
+        def _unlink_missing_ok_sync(p: Path) -> None:
+            p.unlink(missing_ok=True)
 
         for uf in files:
             raw_name = Path(uf.filename or "").name.strip()
@@ -1562,38 +1662,62 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 continue
 
             stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", Path(raw_name).stem).strip(". ") or "IMG"
-            cand_path = dest_dir / f"{stem}{ext}"
-            dup_idx = 1
-            while cand_path.exists():
-                cand_path = dest_dir / f"{stem}_{dup_idx}{ext}"
-                dup_idx += 1
+            tmp_path = dest_dir / f".upload_{uuid.uuid4().hex}.part"
+            file_written = 0
+            tmp_fh: Any = None
+            try:
+                while True:
+                    chunk = await uf.read(upload_chunk_bytes)
+                    if not chunk:
+                        break
+                    if tmp_fh is None:
+                        tmp_fh = await asyncio.to_thread(open, tmp_path, "wb")
+                    await asyncio.to_thread(_write_chunk_sync, tmp_fh, chunk)
+                    file_written += len(chunk)
 
-            data = await uf.read()
-            if not data:
-                skipped_files += 1
-                continue
-            cand_path.write_bytes(data)
-            saved_files += 1
-            total_bytes += len(data)
+                if tmp_fh is None or file_written == 0:
+                    skipped_files += 1
+                    continue
+
+                await asyncio.to_thread(_flush_and_close_sync, tmp_fh)
+                tmp_fh = None
+                await asyncio.to_thread(_finalize_atomic_upload, tmp_path, dest_dir, stem, ext)
+                saved_files += 1
+                total_bytes += file_written
+            finally:
+                if tmp_fh is not None:
+                    try:
+                        await asyncio.to_thread(tmp_fh.close)
+                    except Exception:
+                        pass
+                if tmp_path.exists():
+                    try:
+                        await asyncio.to_thread(_unlink_missing_ok_sync, tmp_path)
+                    except Exception:
+                        pass
+                try:
+                    await uf.close()
+                except Exception:
+                    pass
 
         if saved_files == 0:
             raise HTTPException(status_code=400, detail="未检测到受支持的照片格式（支持 JPG/PNG/WebP/HEIC/RAW 及实况 MOV）")
 
         resolved_lib = normalize_fs_path(ctx.ws.library_dir)
         folder = ctx.ws.db.add_or_get_folder(resolved_lib, "个人私有空间")
-        disc = ctx.ws.pipeline.fast_mount_folder(resolved_lib)
+        disc = await asyncio.to_thread(ctx.ws.pipeline.fast_mount_folder, resolved_lib)
 
         job_id: str | None = None
         if auto_scan:
-            job_id = f"scan_{uuid.uuid4().hex[:10]}"
-            ctx.ws.db.create_job(job_id, "scan", target_path=resolved_lib)
-            bg.add_task(
-                ctx.ws.pipeline.run_scan_and_classify,
-                resolved_lib,
-                job_id,
-                require_mounted_folder=True,
-                scope_to_target_folder=True,
-            )
+            job_id, is_new = ctx.ws.pipeline.register_or_reuse_scan_job(resolved_lib)
+            if is_new:
+                bg.add_task(
+                    ctx.ws.pipeline.run_scan_and_classify,
+                    resolved_lib,
+                    job_id,
+                    require_mounted_folder=True,
+                    scope_to_target_folder=True,
+                )
 
         folders_now = ctx.ws.db.list_folders_with_counts()
         folder_info = next((f for f in folders_now if f["id"] == folder["id"]), folder)
@@ -1659,24 +1783,27 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
                 "discovery": discovery,
             }
 
-        job_id = f"scan_{uuid.uuid4().hex[:10]}"
-        db.create_job(job_id, "scan", target_path=resolved_str)
         if req.run_async:
-            bg.add_task(
-                pipeline.run_scan_and_classify,
-                resolved_str,
-                job_id,
-                require_mounted_folder=True,
-                scope_to_target_folder=True,
-            )
+            job_id, is_new = pipeline.register_or_reuse_scan_job(resolved_str)
+            if is_new:
+                bg.add_task(
+                    pipeline.run_scan_and_classify,
+                    resolved_str,
+                    job_id,
+                    require_mounted_folder=True,
+                    scope_to_target_folder=True,
+                )
             return {
                 "ok": True,
                 "folder": folder,
                 "auto_scan": True,
                 "job_id": job_id,
                 "status": "running",
+                "deduplicated": not is_new,
                 "target_path": resolved_str,
             }
+        job_id = f"scan_{uuid.uuid4().hex[:10]}"
+        db.create_job(job_id, "scan", target_path=resolved_str)
         summary = pipeline.run_scan_and_classify(
             resolved_str,
             job_id,
@@ -1709,17 +1836,25 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         if not target.exists():
             raise HTTPException(status_code=400, detail=f"挂载目录当前不可达: {folder['path']}")
         pipeline.clear_path_cancellation(folder["path"])
+        if run_async:
+            job_id, is_new = pipeline.register_or_reuse_scan_job(folder["path"])
+            if is_new:
+                bg.add_task(
+                    pipeline.run_scan_and_classify,
+                    folder["path"],
+                    job_id,
+                    require_mounted_folder=True,
+                    scope_to_target_folder=True,
+                )
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "status": "running",
+                "deduplicated": not is_new,
+                "target_path": folder["path"],
+            }
         job_id = f"scan_{uuid.uuid4().hex[:10]}"
         db.create_job(job_id, "scan", target_path=folder["path"])
-        if run_async:
-            bg.add_task(
-                pipeline.run_scan_and_classify,
-                folder["path"],
-                job_id,
-                require_mounted_folder=True,
-                scope_to_target_folder=True,
-            )
-            return {"ok": True, "job_id": job_id, "status": "running", "target_path": folder["path"]}
         summary = pipeline.run_scan_and_classify(
             folder["path"],
             job_id,
@@ -2134,11 +2269,15 @@ def create_app(cfg: AppConfig | None = None) -> FastAPI:
         async def event_generator():
             try:
                 yield f"data: {json.dumps({'type': 'connected', 'user_id': ctx.user['user_id']}, ensure_ascii=False)}\n\n"
-                while True:
+                while not pipeline.is_shutting_down:
                     try:
                         ev = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        if ev.get("type") == "server_shutdown" or pipeline.is_shutting_down:
+                            break
                         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     except asyncio.TimeoutError:
+                        if pipeline.is_shutting_down:
+                            break
                         yield ": keepalive\n\n"
             finally:
                 pipeline.events.unsubscribe(queue)

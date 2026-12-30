@@ -205,6 +205,8 @@ class PhotoDatabase:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._write_lock = threading.RLock()
+        self._conns_lock = threading.Lock()
+        self._conns: list[sqlite3.Connection] = []
         self._init_schema()
 
     def _get_conn(self) -> sqlite3.Connection:
@@ -216,7 +218,31 @@ class PhotoDatabase:
             conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
             self._local.conn = conn
+            with self._conns_lock:
+                self._conns.append(conn)
         return conn
+
+    def close(self) -> None:
+        """Close all thread-local connections and truncate WAL so -wal/-shm files are cleanly folded & removed."""
+        with self._write_lock:
+            with self._conns_lock:
+                conns = list(self._conns)
+                self._conns.clear()
+            self._local = threading.local()
+            for c in conns:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            if self.db_path.is_file():
+                try:
+                    ckpt = sqlite3.connect(str(self.db_path), timeout=5.0)
+                    try:
+                        ckpt.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                    finally:
+                        ckpt.close()
+                except Exception:
+                    pass
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -475,6 +501,8 @@ class PhotoDatabase:
                         mid_img_path = COALESCE(?, mid_img_path),
                         thumb_path = COALESCE(?, thumb_path),
                         is_long_image = ?,
+                        status = CASE WHEN status = 'error' THEN 'pending' ELSE status END,
+                        error_msg = CASE WHEN status = 'error' THEN NULL ELSE error_msg END,
                         updated_at = ?
                     WHERE photo_id = ?
                     """,
@@ -756,6 +784,8 @@ class PhotoDatabase:
                             location_id = CASE WHEN COALESCE(location_override, 0) = 0 AND ? = 1 THEN ? ELSE COALESCE(location_id, ?) END,
                             location_source = CASE WHEN COALESCE(location_override, 0) = 0 AND ? = 1 THEN ? ELSE COALESCE(location_source, ?) END,
                             location_override = CASE WHEN ? = 1 THEN 1 ELSE location_override END,
+                            status = CASE WHEN status = 'error' THEN 'pending' ELSE status END,
+                            error_msg = CASE WHEN status = 'error' THEN NULL ELSE error_msg END,
                             updated_at = ?
                         WHERE photo_id = ?
                         """,
@@ -885,6 +915,16 @@ class PhotoDatabase:
             conn.execute(
                 "UPDATE photos SET status = ?, error_msg = ?, updated_at = ? WHERE photo_id = ?",
                 (status, error_msg, utc_now_iso(), photo_id),
+            )
+
+    def mark_photos_status_bulk(self, photo_ids: list[str], status: str, error_msg: str | None = None) -> None:
+        if not photo_ids:
+            return
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.executemany(
+                "UPDATE photos SET status = ?, error_msg = ?, updated_at = ? WHERE photo_id = ?",
+                [(status, error_msg, now, pid) for pid in photo_ids],
             )
 
     # ------------------------------------------------------------------

@@ -1,17 +1,17 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.svg" alt="NAS Photo Studio Banner" width="100%" />
+<p align="center">
+  <img src="./docs/assets/hero-banner.svg" alt="NAS Photo Studio：面向本地 NAS 相册的多标签分类、语义检索与多用户物理隔离工作台" width="100%" />
+</p>
 
-<br />
-
-[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
-[![FastAPI](https://img.shields.io/badge/FastAPI-2.2.0-009688?style=flat-square&logo=fastapi&logoColor=white)](src/api/main.py)
-[![TensorRT](https://img.shields.io/badge/TensorRT-10.3%20FP16-76B900?style=flat-square&logo=nvidia&logoColor=white)](configs/models.yaml)
-[![Jetson Orin](https://img.shields.io/badge/Jetson%20Orin-NVJPG%20%7C%20VIC%20%7C%20CUDA-76B900?style=flat-square&logo=nvidia&logoColor=white)](src/core/hw_accel.py)
-[![LanceDB](https://img.shields.io/badge/Vector%20DB-LanceDB-FF6B35?style=flat-square)](src/core/vector_store.py)
-[![SQLite WAL](https://img.shields.io/badge/Storage-SQLite%20WAL-003B57?style=flat-square&logo=sqlite&logoColor=white)](src/core/db.py)
-[![Privacy](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Isolated-10B981?style=flat-square)](src/auth/path_sandbox.py)
-[![Tests](https://img.shields.io/badge/Pytest-24%20Tests-22C55E?style=flat-square&logo=pytest&logoColor=white)](tests/)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-1F2328?style=flat-square&logo=python&logoColor=white)](pyproject.toml)
+[![FastAPI](https://img.shields.io/badge/FastAPI-2.2.0-1F2328?style=flat-square&logo=fastapi&logoColor=white)](src/api/main.py)
+[![TensorRT](https://img.shields.io/badge/TensorRT-10.3%20FP16-24527A?style=flat-square&logo=nvidia&logoColor=white)](configs/models.yaml)
+[![Jetson Orin](https://img.shields.io/badge/Jetson%20Orin-NVJPG%20%7C%20VIC%20%7C%20CUDA-24527A?style=flat-square&logo=nvidia&logoColor=white)](src/core/hw_accel.py)
+[![LanceDB](https://img.shields.io/badge/Vector%20DB-LanceDB-4B5563?style=flat-square)](src/core/vector_store.py)
+[![SQLite WAL](https://img.shields.io/badge/Storage-SQLite%20WAL-4B5563?style=flat-square&logo=sqlite&logoColor=white)](src/core/db.py)
+[![Privacy](https://img.shields.io/badge/Privacy-100%25%20Local%20%26%20Isolated-24527A?style=flat-square)](src/auth/path_sandbox.py)
+[![Tests](https://img.shields.io/badge/Pytest-24%20Tests-1F2328?style=flat-square&logo=pytest&logoColor=white)](tests/)
 
 <p>
   <strong>
@@ -34,9 +34,9 @@
 
 ## ✨ 核心亮点
 
-<div align="center">
-  <img src="docs/assets/core-pillars.svg" alt="三大核心特色：极速扫描、全本地模型部署、强隐私保护" width="100%" />
-</div>
+<p align="center">
+  <img src="./docs/assets/core-pillars.svg" alt="三大核心架构支点：极速硬件加速扫描、全本地多模型热切换、强隐私物理级隔离" width="100%" />
+</p>
 
 ### 1. ⚡ 极速扫描与 Jetson Orin 原生硬件加速
 
@@ -141,9 +141,9 @@ flowchart LR
 
 ### 端到端流水线概览
 
-<div align="center">
-  <img src="docs/assets/pipeline-overview.svg" alt="端到端全本地处理流水线" width="100%" />
-</div>
+<p align="center">
+  <img src="./docs/assets/pipeline-overview.svg" alt="端到端全本地处理流水线：从只读发现、硬件预处理、单上下文推理到门禁融合与物理隔离存储" width="100%" />
+</p>
 
 ### 总体解耦架构图
 

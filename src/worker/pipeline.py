@@ -140,6 +140,48 @@ class PhotoPipeline:
         self._cancel_lock = threading.Lock()
         self._cancelled_jobs: set[str] = set()
         self._cancelled_paths: set[str] = set()
+        self._shutdown_event = threading.Event()
+        self._scan_exec_lock = threading.Lock()
+        self._active_scans_lock = threading.Lock()
+        self._active_scans: dict[str, str] = {}
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutdown_event.is_set()
+
+    def request_shutdown(self) -> None:
+        """Signal active jobs & SSE streams to stop cleanly on SIGTERM/SIGINT so server exits without SIGKILL."""
+        self._shutdown_event.set()
+        self.events.publish({"type": "server_shutdown"})
+
+    def find_overlapping_active_scan(self, target_dir: str | Path) -> tuple[str, str] | None:
+        """Check if an active scan job already covers `target_dir` (exact match or parent folder)."""
+        norm_p = normalize_fs_path(target_dir).rstrip("/")
+        with self._active_scans_lock:
+            for act_path, act_jid in list(self._active_scans.items()):
+                if self.is_cancelled(act_jid, act_path):
+                    continue
+                if act_path == norm_p or norm_p.startswith(f"{act_path}/"):
+                    return act_jid, act_path
+        return None
+
+    def register_or_reuse_scan_job(self, target_dir: str | Path) -> tuple[str, bool]:
+        """
+        Atomically reuse an already-running scan job covering `target_dir`, or register a new scan job.
+        Returns (job_id, is_new_job). Prevents duplicate concurrent scans on the same directory (C2).
+        """
+        norm_p = normalize_fs_path(target_dir)
+        norm_key = norm_p.rstrip("/")
+        with self._active_scans_lock:
+            for act_path, act_jid in list(self._active_scans.items()):
+                if self.is_cancelled(act_jid, act_path):
+                    continue
+                if act_path == norm_key or norm_key.startswith(f"{act_path}/"):
+                    return act_jid, False
+            new_jid = f"scan_{uuid.uuid4().hex[:10]}"
+            self.db.create_job(new_jid, "scan", target_path=norm_p)
+            self._active_scans[norm_key] = new_jid
+            return new_jid, True
 
     def clear_path_cancellation(self, folder_path: str) -> None:
         pfx = normalize_fs_path(folder_path).rstrip("/")
@@ -185,6 +227,8 @@ class PhotoPipeline:
         return cancelled_ids
 
     def is_cancelled(self, job_id: str | None = None, target_path: str | None = None) -> bool:
+        if self._shutdown_event.is_set():
+            return True
         norm_tp = normalize_fs_path(target_path).rstrip("/") if target_path else ""
         with self._cancel_lock:
             if job_id and job_id in self._cancelled_jobs:
@@ -477,6 +521,7 @@ class PhotoPipeline:
         force_recompute: bool = False,
         require_mounted_folder: bool = False,
         predecoded_work_rgb: np.ndarray | None = None,
+        defer_mark_indexed: bool = False,
     ) -> dict[str, Any]:
         """Run GPU signals extraction (using zero-copy CUDA multi-crop preprocess when available) and apply fused tags."""
         pid = photo_row["photo_id"]
@@ -621,6 +666,8 @@ class PhotoPipeline:
                 emb_id,
                 {"crop_vectors": crop_vecs, "count": len(crop_vecs)},
             )
+        elif global_vec is not None and pid not in self.vectors.get_durable_ids(emb_id):
+            self.vectors.upsert_embeddings(emb_id, [(pid, global_vec)])
 
         assert global_vec is not None
 
@@ -697,7 +744,11 @@ class PhotoPipeline:
 
         for bbox in decision.ambiguous_crops_for_vlm:
             self.db.enqueue_review(pid, "face_crop_ambiguous", bbox)
-        self.db.mark_photo_status(pid, "indexed")
+        if not defer_mark_indexed:
+            # Ensure vector is durable on disk before marking photo 'indexed' in SQLite (A2)
+            if self.vectors.is_batching:
+                self.vectors.flush()
+            self.db.mark_photo_status(pid, "indexed")
 
         tag_list = [t["tag"] for t in applied]
         self.events.publish(
@@ -787,6 +838,31 @@ class PhotoPipeline:
         cache_writer.flush()
         return processed, errors
 
+    def _photo_needs_gpu_inference(
+        self,
+        p_row: dict[str, Any],
+        emb_id: str,
+        durable_vec_pids: set[str],
+    ) -> bool:
+        """
+        Determine if a photo row needs Pass-2 GPU inference:
+        - Includes 'pending', 'unscanned', AND 'error' (so transient inference failures retry on rescan - C1),
+          excluding only 'err_*' Pass-1 corrupt-file placeholders (which Pass-1 itself retries via file_size=0).
+        - Includes any photo whose vector is missing from durable LanceDB storage (self-healing after SIGKILL - A2).
+        - Includes any photo missing required region/face_crop signals for the active embedding model.
+        """
+        pid = str(p_row.get("photo_id") or "")
+        if not pid or pid.startswith("err_"):
+            return False
+        st = p_row.get("status")
+        if st in ("pending", "unscanned", "error"):
+            return True
+        if pid not in durable_vec_pids:
+            return True
+        if not self.db.has_signal(pid, "face_crop_embeddings", emb_id):
+            return True
+        return False
+
     def run_scan_and_classify(
         self,
         target_dir: str | Path,
@@ -799,220 +875,235 @@ class PhotoPipeline:
         Hardware-Accelerated Multi-Threaded Streaming Scan & Classification Pipeline:
         - Overlaps 4-worker Pass-1 (single-read blake3 + EXIF + 2x NVJPG/VIC + async WebP) concurrently
           with Pass-2 GPU TensorRT FP16 + CUDA multi-crop inference via a bounded in-memory queue.
-        - Eliminates redundant disk write-then-read of 1280px working images while reserving 3 OS/UI CPU cores.
+        - Enforces per-pipeline scan mutex (C2), lossless EOF sentinel handoff (A3), write-ahead LanceDB
+          durability before SQLite 'indexed' commit + missing-vector self-healing (A2), and error retry (C1).
         """
         resolved_str = normalize_fs_path(target_dir)
+        norm_key = resolved_str.rstrip("/")
         jid = job_id or f"scan_{uuid.uuid4().hex[:10]}"
         if job_id is None:
             self.db.create_job(jid, "scan", target_path=resolved_str)
+
+        with self._active_scans_lock:
+            self._active_scans.setdefault(norm_key, jid)
 
         t0 = time.perf_counter()
         check_cancel = lambda: self.is_cancelled(jid, resolved_str) or (
             require_mounted_folder and not self.db.is_path_under_mounted_folders(resolved_str)
         )
 
-        governor, cache_writer = get_shared_governor_and_writer(self.cfg.runtime)
-        q_cap = governor.plan.inflight_queue_size
-        gpu_queue: queue.Queue[tuple[dict[str, Any], np.ndarray | None] | None] = queue.Queue(maxsize=q_cap)
-        emb_id = self.cfg.active_models["embedding"]
-
-        enqueued_pids: set[str] = set()
-        enq_lock = threading.Lock()
-        prog_lock = threading.Lock()
-        # Identify photos already in DB before Pass 1 that still require GPU inference so they aren't double-counted
-        pre_scoped = self.db.list_all_photos_metadata(
-            folder_prefix=resolved_str if scope_to_target_folder else None
-        )
-        pre_need_gpu_pids = {
-            p["photo_id"]
-            for p in pre_scoped
-            if p["status"] != "error"
-            and (
-                p["status"] in ("pending", "unscanned")
-                or not self.db.has_signal(p["photo_id"], "face_crop_embeddings", emb_id)
-            )
-        }
-        progress_tracker: dict[str, int] = {
-            "total": 0,
-            "done": 0,
-            "last_emitted_done": -1,
-            "last_emitted_total": -1,
-        }
-        producer_state: dict[str, Any] = {
-            "scan_sum": None,
-            "error": None,
-            "pass1_done": False,
-        }
-
-        def _emit_overall_progress(*, add_done: int = 0, set_total: int | None = None, add_total: int = 0, force: bool = False) -> None:
-            with prog_lock:
-                if set_total is not None:
-                    progress_tracker["total"] = max(progress_tracker["total"], int(set_total))
-                if add_total > 0:
-                    progress_tracker["total"] += int(add_total)
-                if add_done > 0:
-                    progress_tracker["done"] += int(add_done)
-                tot = max(progress_tracker["total"], progress_tracker["done"])
-                progress_tracker["total"] = tot
-                cur = progress_tracker["done"]
-                should_send = (
-                    force
-                    or (tot != progress_tracker["last_emitted_total"])
-                    or (cur == tot and tot > 0)
-                    or (cur - progress_tracker["last_emitted_done"] >= 2)
-                )
-                if not should_send:
-                    return
-                progress_tracker["last_emitted_done"] = cur
-                progress_tracker["last_emitted_total"] = tot
-
-            self.db.update_job(jid, processed_items=cur, total_items=tot)
-            self.events.publish(
-                {
-                    "type": "job_progress",
-                    "job_id": jid,
-                    "stage": "overall",
-                    "processed": cur,
-                    "total": tot,
-                }
-            )
-
-        def _push_queue_cancellable(item: tuple[dict[str, Any], np.ndarray | None]) -> None:
-            while True:
+        scan_lock_acquired = False
+        try:
+            # C2: Serialize concurrent scan calls cleanly so overlapping scans never double-infer the same photos
+            while not self._scan_exec_lock.acquire(timeout=0.1):
                 if check_cancel():
-                    raise ScanCancelledError("Job cancelled while streaming to GPU")
-                try:
-                    gpu_queue.put(item, timeout=0.05)
-                    return
-                except queue.Full:
-                    continue
+                    raise ScanCancelledError("Job cancelled while waiting for active scan lock")
+            scan_lock_acquired = True
 
-        def _on_file_settled_no_gpu(kind: str, settled_pid: str) -> None:
-            if kind == "unchanged" and settled_pid and settled_pid in pre_need_gpu_pids:
-                # This file will still run GPU in `leftover` below; count it when GPU finishes
-                return
-            _emit_overall_progress(add_done=1)
+            if check_cancel():
+                raise ScanCancelledError("Job cancelled before Pass 1")
 
-        def _on_pass1_photo_prepared(p_row: dict[str, Any], prep: PreparedImages | None) -> None:
-            pid = p_row["photo_id"]
-            is_dup_of_enqueued = False
-            with enq_lock:
-                if pid in enqueued_pids:
-                    is_dup_of_enqueued = True
-                else:
-                    enqueued_pids.add(pid)
-            if is_dup_of_enqueued:
-                _emit_overall_progress(add_done=1)
-                return
-            work_arr = prep.work_rgb if prep is not None else None
-            _push_queue_cancellable((p_row, work_arr))
+            governor, cache_writer = get_shared_governor_and_writer(self.cfg.runtime)
+            q_cap = governor.plan.inflight_queue_size
+            gpu_queue: queue.Queue[tuple[dict[str, Any], np.ndarray | None] | None] = queue.Queue(maxsize=q_cap)
+            emb_id = self.cfg.active_models["embedding"]
 
-        def _producer_main() -> None:
-            governor.init_worker_thread()
-            try:
-                scan_sum = self.scanner.scan_pass1(
-                    resolved_str,
-                    on_progress=None,
-                    should_cancel=check_cancel,
-                    require_mounted_folder=require_mounted_folder,
-                    on_total_discovered=lambda tot: _emit_overall_progress(set_total=tot, force=True),
-                    on_file_settled=_on_file_settled_no_gpu,
-                    on_photo_prepared=_on_pass1_photo_prepared,
-                    retain_work_rgb=True,
-                    flush_cache_on_exit=False,
-                )
-                producer_state["scan_sum"] = scan_sum
-                producer_state["pass1_done"] = True
+            enqueued_pids: set[str] = set()
+            enq_lock = threading.Lock()
+            prog_lock = threading.Lock()
+            consumer_active = threading.Event()
+            consumer_active.set()
+
+            # Identify photos already in DB before Pass 1 that require GPU (including 'error' & missing LanceDB vectors!)
+            durable_before = self.vectors.get_durable_ids(emb_id)
+            pre_scoped = self.db.list_all_photos_metadata(
+                folder_prefix=resolved_str if scope_to_target_folder else None
+            )
+            pre_need_gpu_pids = {
+                p["photo_id"]
+                for p in pre_scoped
+                if self._photo_needs_gpu_inference(p, emb_id, durable_before)
+            }
+            progress_tracker: dict[str, int] = {
+                "total": 0,
+                "done": 0,
+                "last_emitted_done": -1,
+                "last_emitted_total": -1,
+            }
+            producer_state: dict[str, Any] = {
+                "scan_sum": None,
+                "error": None,
+                "pass1_done": False,
+            }
+
+            def _emit_overall_progress(*, add_done: int = 0, set_total: int | None = None, add_total: int = 0, force: bool = False) -> None:
+                with prog_lock:
+                    if set_total is not None:
+                        progress_tracker["total"] = max(progress_tracker["total"], int(set_total))
+                    if add_total > 0:
+                        progress_tracker["total"] += int(add_total)
+                    if add_done > 0:
+                        progress_tracker["done"] += int(add_done)
+                    tot = max(progress_tracker["total"], progress_tracker["done"])
+                    progress_tracker["total"] = tot
+                    cur = progress_tracker["done"]
+                    should_send = (
+                        force
+                        or (tot != progress_tracker["last_emitted_total"])
+                        or (cur == tot and tot > 0)
+                        or (cur - progress_tracker["last_emitted_done"] >= 2)
+                    )
+                    if not should_send:
+                        return
+                    progress_tracker["last_emitted_done"] = cur
+                    progress_tracker["last_emitted_total"] = tot
+
+                self.db.update_job(jid, processed_items=cur, total_items=tot)
                 self.events.publish(
                     {
-                        "type": "scan_pass1_done",
+                        "type": "job_progress",
                         "job_id": jid,
-                        "discovered": scan_sum.discovered_files,
-                        "newly_queued": scan_sum.newly_queued_for_gpu,
+                        "stage": "overall",
+                        "processed": cur,
+                        "total": tot,
                     }
                 )
 
-                if check_cancel():
-                    raise ScanCancelledError("Job cancelled after Pass 1")
-
-                # Pick up any pre-existing pending/unscanned photos in scope that Pass 1 skipped as unchanged
-                scoped_now = self.db.list_all_photos_metadata(
-                    folder_prefix=resolved_str if scope_to_target_folder else None
-                )
-                with enq_lock:
-                    already_enq = set(enqueued_pids)
-                leftover = [
-                    p
-                    for p in scoped_now
-                    if p["photo_id"] not in already_enq
-                    and p["status"] != "error"
-                    and (
-                        p["status"] in ("pending", "unscanned")
-                        or not self.db.has_signal(p["photo_id"], "face_crop_embeddings", emb_id)
-                    )
-                ]
-                extra_outside = sum(1 for lp in leftover if lp["photo_id"] not in pre_need_gpu_pids)
-                with enq_lock:
-                    for lp in leftover:
-                        enqueued_pids.add(lp["photo_id"])
-                if extra_outside > 0:
-                    _emit_overall_progress(add_total=extra_outside, force=True)
-
-                if leftover:
-                    with ThreadPoolExecutor(
-                        max_workers=governor.plan.decode_workers,
-                        thread_name_prefix="leftover-prefetch",
-                        initializer=governor.init_worker_thread,
-                    ) as pre_pool:
-                        win: deque[tuple[dict[str, Any], Future[tuple[dict[str, Any], np.ndarray]]]] = deque()
-                        l_it = iter(leftover)
-                        l_done = False
-
-                        def _fill_leftover() -> None:
-                            nonlocal l_done
-                            while not l_done and len(win) < q_cap:
-                                if check_cancel():
-                                    l_done = True
-                                    break
-                                try:
-                                    nxt_r = next(l_it)
-                                except StopIteration:
-                                    l_done = True
-                                    break
-                                win.append((nxt_r, pre_pool.submit(self._preload_photo_work_rgb, nxt_r)))
-
-                        _fill_leftover()
-                        while win:
-                            if check_cancel():
-                                for _, f in win:
-                                    f.cancel()
-                                raise ScanCancelledError("Job cancelled during leftover prefetch")
-                            orig_r, fut = win.popleft()
-                            try:
-                                upd_r, rgb_arr = fut.result()
-                                _push_queue_cancellable((upd_r, rgb_arr))
-                            except ScanCancelledError:
-                                raise
-                            except Exception as exc:
-                                # Push row with None array so consumer records infer_error cleanly
-                                _push_queue_cancellable(({**orig_r, "_preload_err": str(exc)}, None))
-                            _fill_leftover()
-            except BaseException as exc:
-                producer_state["error"] = exc
-            finally:
+            def _push_queue_cancellable(item: tuple[dict[str, Any], np.ndarray | None]) -> None:
                 while True:
+                    if check_cancel() or not consumer_active.is_set():
+                        raise ScanCancelledError("Job cancelled while streaming to GPU")
                     try:
-                        gpu_queue.put(None, timeout=0.05)
-                        break
+                        gpu_queue.put(item, timeout=0.05)
+                        return
                     except queue.Full:
-                        try:
-                            gpu_queue.get_nowait()
-                        except queue.Empty:
-                            pass
+                        continue
 
-        try:
-            if check_cancel():
-                raise ScanCancelledError("Job cancelled before Pass 1")
+            def _on_file_settled_no_gpu(kind: str, settled_pid: str) -> None:
+                if kind in ("unchanged", "dedup_reused") and settled_pid and settled_pid in pre_need_gpu_pids:
+                    # Photo still needs GPU repair/retry in `leftover` below; count it when GPU finishes
+                    return
+                _emit_overall_progress(add_done=1)
+
+            def _on_pass1_photo_prepared(p_row: dict[str, Any], prep: PreparedImages | None) -> None:
+                pid = p_row["photo_id"]
+                is_dup_of_enqueued = False
+                with enq_lock:
+                    if pid in enqueued_pids:
+                        is_dup_of_enqueued = True
+                    else:
+                        enqueued_pids.add(pid)
+                if is_dup_of_enqueued:
+                    _emit_overall_progress(add_done=1)
+                    return
+                work_arr = prep.work_rgb if prep is not None else None
+                _push_queue_cancellable((p_row, work_arr))
+
+            def _producer_main() -> None:
+                governor.init_worker_thread()
+                try:
+                    scan_sum = self.scanner.scan_pass1(
+                        resolved_str,
+                        on_progress=None,
+                        should_cancel=check_cancel,
+                        require_mounted_folder=require_mounted_folder,
+                        on_total_discovered=lambda tot: _emit_overall_progress(set_total=tot, force=True),
+                        on_file_settled=_on_file_settled_no_gpu,
+                        on_photo_prepared=_on_pass1_photo_prepared,
+                        retain_work_rgb=True,
+                        flush_cache_on_exit=False,
+                    )
+                    producer_state["scan_sum"] = scan_sum
+                    producer_state["pass1_done"] = True
+                    self.events.publish(
+                        {
+                            "type": "scan_pass1_done",
+                            "job_id": jid,
+                            "discovered": scan_sum.discovered_files,
+                            "newly_queued": scan_sum.newly_queued_for_gpu,
+                        }
+                    )
+
+                    if check_cancel():
+                        raise ScanCancelledError("Job cancelled after Pass 1")
+
+                    # Pick up pre-existing pending/unscanned/error/missing-vector photos skipped as unchanged in Pass 1
+                    durable_now = self.vectors.get_durable_ids(emb_id)
+                    scoped_now = self.db.list_all_photos_metadata(
+                        folder_prefix=resolved_str if scope_to_target_folder else None
+                    )
+                    with enq_lock:
+                        already_enq = set(enqueued_pids)
+                    leftover = [
+                        p
+                        for p in scoped_now
+                        if p["photo_id"] not in already_enq
+                        and self._photo_needs_gpu_inference(p, emb_id, durable_now)
+                    ]
+                    extra_outside = sum(1 for lp in leftover if lp["photo_id"] not in pre_need_gpu_pids)
+                    with enq_lock:
+                        for lp in leftover:
+                            enqueued_pids.add(lp["photo_id"])
+                    if extra_outside > 0:
+                        _emit_overall_progress(add_total=extra_outside, force=True)
+
+                    if leftover:
+                        with ThreadPoolExecutor(
+                            max_workers=governor.plan.decode_workers,
+                            thread_name_prefix="leftover-prefetch",
+                            initializer=governor.init_worker_thread,
+                        ) as pre_pool:
+                            win: deque[tuple[dict[str, Any], Future[tuple[dict[str, Any], np.ndarray]]]] = deque()
+                            l_it = iter(leftover)
+                            l_done = False
+
+                            def _fill_leftover() -> None:
+                                nonlocal l_done
+                                while not l_done and len(win) < q_cap:
+                                    if check_cancel():
+                                        l_done = True
+                                        break
+                                    try:
+                                        nxt_r = next(l_it)
+                                    except StopIteration:
+                                        l_done = True
+                                        break
+                                    win.append((nxt_r, pre_pool.submit(self._preload_photo_work_rgb, nxt_r)))
+
+                            _fill_leftover()
+                            while win:
+                                if check_cancel():
+                                    for _, f in win:
+                                        f.cancel()
+                                    raise ScanCancelledError("Job cancelled during leftover prefetch")
+                                orig_r, fut = win.popleft()
+                                try:
+                                    upd_r, rgb_arr = fut.result()
+                                    _push_queue_cancellable((upd_r, rgb_arr))
+                                except ScanCancelledError:
+                                    raise
+                                except Exception as exc:
+                                    _push_queue_cancellable(({**orig_r, "_preload_err": str(exc)}, None))
+                                _fill_leftover()
+                except BaseException as exc:
+                    producer_state["error"] = exc
+                finally:
+                    # A3 FIX: Wait for consumer to drain valid queued photos before placing None sentinel!
+                    # Only drain an item if the consumer already stopped or job was cancelled/errored.
+                    while True:
+                        try:
+                            gpu_queue.put(None, timeout=0.05)
+                            break
+                        except queue.Full:
+                            if (
+                                not consumer_active.is_set()
+                                or producer_state["error"] is not None
+                                or check_cancel()
+                            ):
+                                try:
+                                    gpu_queue.get_nowait()
+                                except queue.Empty:
+                                    pass
 
             _emit_overall_progress(set_total=0, force=True)
             prod_thread = threading.Thread(
@@ -1024,49 +1115,77 @@ class PhotoPipeline:
 
             processed = 0
             infer_errors = 0
+            unflushed_indexed_pids: list[str] = []
 
-            with governor.pin_current_thread_temporarily(), self.vectors.batch_writes():
-                while True:
-                    if check_cancel():
-                        raise ScanCancelledError("Job cancelled during streaming GPU classification")
-                    if producer_state["error"] is not None and gpu_queue.empty():
-                        break
-                    try:
-                        item = gpu_queue.get(timeout=0.05)
-                    except queue.Empty:
-                        continue
-                    if item is None:
-                        break
+            def _commit_durable_indexed_batch() -> None:
+                if not unflushed_indexed_pids:
+                    return
+                # A2 FIX: Commit LanceDB vectors to disk FIRST, then mark photos 'indexed' in SQLite!
+                self.vectors.flush()
+                self.db.mark_photos_status_bulk(unflushed_indexed_pids, "indexed")
+                unflushed_indexed_pids.clear()
 
-                    p_row, pre_rgb = item
-                    del item
-                    if "_preload_err" in p_row:
-                        infer_errors += 1
-                        self.db.mark_photo_status(p_row["photo_id"], "error", str(p_row["_preload_err"]))
-                    else:
+            try:
+                with governor.pin_current_thread_temporarily(), self.vectors.batch_writes():
+                    while True:
+                        if check_cancel():
+                            raise ScanCancelledError("Job cancelled during streaming GPU classification")
+                        if producer_state["error"] is not None and gpu_queue.empty():
+                            break
                         try:
-                            self.infer_single_photo(
-                                p_row,
-                                require_mounted_folder=require_mounted_folder,
-                                predecoded_work_rgb=pre_rgb,
-                            )
-                        except ScanCancelledError:
-                            raise
-                        except Exception as exc:
-                            infer_errors += 1
-                            self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
-                        finally:
-                            pre_rgb = None
+                            item = gpu_queue.get(timeout=0.05)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            break
 
-                    processed += 1
-                    _emit_overall_progress(add_done=1, force=(processed % 2 == 0 or producer_state["pass1_done"]))
+                        p_row, pre_rgb = item
+                        del item
+                        if "_preload_err" in p_row:
+                            infer_errors += 1
+                            self.db.mark_photo_status(p_row["photo_id"], "error", str(p_row["_preload_err"]))
+                        else:
+                            try:
+                                self.infer_single_photo(
+                                    p_row,
+                                    require_mounted_folder=require_mounted_folder,
+                                    predecoded_work_rgb=pre_rgb,
+                                    defer_mark_indexed=True,
+                                )
+                                unflushed_indexed_pids.append(p_row["photo_id"])
+                                if len(unflushed_indexed_pids) >= 8:
+                                    _commit_durable_indexed_batch()
+                            except ScanCancelledError:
+                                raise
+                            except Exception as exc:
+                                infer_errors += 1
+                                self.db.mark_photo_status(p_row["photo_id"], "error", str(exc))
+                            finally:
+                                pre_rgb = None
+
+                        processed += 1
+                        _emit_overall_progress(add_done=1, force=(processed % 2 == 0 or producer_state["pass1_done"]))
+            finally:
+                consumer_active.clear()
+                # Drain any leftover arrays so producer unblocks immediately on cancellation
+                while not gpu_queue.empty():
+                    try:
+                        gpu_queue.get_nowait()
+                    except queue.Empty:
+                        break
+                # Persist any already-inferred photos cleanly even when stopped mid-scan by SIGTERM or Cancel!
+                try:
+                    _commit_durable_indexed_batch()
+                except Exception:
+                    pass
+                try:
+                    cache_writer.flush()
+                except Exception:
+                    pass
 
             prod_thread.join(timeout=10.0)
             if producer_state["error"] is not None:
                 raise producer_state["error"]
-
-            # Ensure all background async WebP cache writes are persisted on disk before job completion
-            cache_writer.flush()
 
             if check_cancel():
                 raise ScanCancelledError("Job cancelled before post-fusion")
@@ -1113,19 +1232,26 @@ class PhotoPipeline:
             self.events.publish({"type": "job_completed", "job_id": jid, "summary": summary})
             return summary
         except ScanCancelledError as c_exc:
+            end_status = "interrupted" if self._shutdown_event.is_set() else "cancelled"
             cancel_info = {
                 "job_id": jid,
-                "status": "cancelled",
+                "status": end_status,
                 "reason": str(c_exc),
                 "elapsed_sec": round(time.perf_counter() - t0, 2),
             }
-            self.db.update_job(jid, status="cancelled", detail=cancel_info)
+            self.db.update_job(jid, status=end_status, detail=cancel_info)
             self.events.publish({"type": "job_cancelled", "job_id": jid, "summary": cancel_info})
             return cancel_info
         except Exception as exc:
             self.db.update_job(jid, status="failed", detail={"error": str(exc)})
             self.events.publish({"type": "job_failed", "job_id": jid, "error": str(exc)})
             raise
+        finally:
+            if scan_lock_acquired:
+                self._scan_exec_lock.release()
+            with self._active_scans_lock:
+                if self._active_scans.get(norm_key) == jid:
+                    self._active_scans.pop(norm_key, None)
 
     def reanalyze_photos(
         self,
@@ -1142,7 +1268,12 @@ class PhotoPipeline:
 
         t0 = time.perf_counter()
         try:
-            all_meta = [p for p in self.db.list_all_photos_metadata() if p["status"] != "error"]
+            # C1 FIX: Include 'error' status photos (excluding only 'err_*' un-decodable placeholders) so failed inferences can be retried!
+            all_meta = [
+                p
+                for p in self.db.list_all_photos_metadata()
+                if not str(p.get("photo_id") or "").startswith("err_")
+            ]
             targets: list[dict[str, Any]] = []
 
             if photo_ids:
@@ -1291,12 +1422,20 @@ class PhotoPipeline:
             if not getattr(verifier, "enabled", False):
                 raise RuntimeError("请先在网页端开启「快慢双系统 VLM」开关")
 
-            all_meta = {p["photo_id"]: p for p in self.db.list_all_photos_metadata() if p["status"] != "error"}
+            all_meta = {
+                p["photo_id"]: p
+                for p in self.db.list_all_photos_metadata()
+                if not str(p.get("photo_id") or "").startswith("err_")
+            }
             if scope == "selected" and photo_ids:
                 targets = [all_meta[pid] for pid in photo_ids if pid in all_meta]
             else:
                 untagged_items = self.db.query_studio_photos(untagged_only=True)["items"]
-                targets = [all_meta[it["id"]] for it in untagged_items if it["id"] in all_meta]
+                targets = [
+                    all_meta[it["id"]]
+                    for it in untagged_items
+                    if it["id"] in all_meta and all_meta[it["id"]]["status"] != "error"
+                ]
 
             self.db.update_job(jid, total_items=len(targets), processed_items=0)
             self.events.publish(

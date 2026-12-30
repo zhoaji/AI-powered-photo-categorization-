@@ -41,8 +41,8 @@ class JetsonNativeAccel:
         self._cuda_ok = False
         self._load_library()
 
-    def _load_library(self) -> None:
-        if not self.so_path.is_file() and _BUILD_SCRIPT_PATH.is_file():
+    def _try_build_native_so(self) -> None:
+        if _BUILD_SCRIPT_PATH.is_file():
             try:
                 subprocess.run(
                     ["bash", str(_BUILD_SCRIPT_PATH)],
@@ -54,12 +54,29 @@ class JetsonNativeAccel:
             except Exception:
                 pass
 
+    def _load_library(self) -> None:
+        if not self.so_path.is_file():
+            self._try_build_native_so()
+
         if not self.so_path.is_file():
             self._load_error = f"Shared library not found: {self.so_path}"
             return
 
+        for attempt in range(2):
+            try:
+                lib = ctypes.CDLL(str(self.so_path))
+                self._load_error = ""
+                break
+            except OSError as exc:
+                self._load_error = str(exc)
+                self.lib = None
+                if attempt == 0 and _BUILD_SCRIPT_PATH.is_file():
+                    # Auto-rebuild once if pre-existing .so came from a mismatched JetPack/CUDA linker state
+                    self._try_build_native_so()
+                    continue
+                return
+
         try:
-            lib = ctypes.CDLL(str(self.so_path))
             lib.orin_hw_nvjpg_vic_available.argtypes = []
             lib.orin_hw_nvjpg_vic_available.restype = ctypes.c_int
 
@@ -582,6 +599,7 @@ def get_hw_accel_status(runtime_cfg: dict[str, Any] | None = None) -> dict[str, 
     return {
         "enabled": plan.hw_enabled,
         "native_library_loaded": native.lib is not None,
+        "load_error": native._load_error,
         "nvjpg_vic_active": nvjpg_ready,
         "cuda_preprocess_active": cuda_ready,
         "nvjpg_engines": 2 if nvjpg_ready else 0,

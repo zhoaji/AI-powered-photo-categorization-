@@ -48,8 +48,8 @@ while IFS= read -r pid; do
   kill -TERM "$pid" 2>/dev/null || true
 done <<< "$PIDS"
 
-# 最多等待 5 秒优雅退出（确保 SQLite WAL 正常关闭）
-for _ in $(seq 1 10); do
+# 最多等待 15 秒优雅退出（服务收到 SIGTERM 后会立即中断扫描任务、刷写 LanceDB 并执行 SQLite WAL TRUNCATE 落盘）
+for _ in $(seq 1 60); do
   ALIVE=""
   while IFS= read -r pid; do
     [[ -z "$pid" ]] && continue
@@ -58,7 +58,7 @@ for _ in $(seq 1 10); do
     fi
   done <<< "$PIDS"
   [[ -z "$ALIVE" ]] && break
-  sleep 0.5
+  sleep 0.25
 done
 
 # 若仍有进程未退出，则强制结束

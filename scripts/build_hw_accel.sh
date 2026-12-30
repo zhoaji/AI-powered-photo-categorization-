@@ -14,7 +14,7 @@ MMAPI_INC="/usr/src/jetson_multimedia_api/include"
 NVIDIA_LIB="/usr/lib/aarch64-linux-gnu/nvidia"
 CUDA_LIB="/usr/local/cuda/lib64"
 
-if [[ ! -x "$NVCC" || ! -d "$MMAPI_INC" || ! -f "$NVIDIA_LIB/libnvjpeg.so" ]]; then
+if [[ ! -x "$NVCC" || ! -d "$MMAPI_INC" || ! -f "$NVIDIA_LIB/libnvbufsurface.so" ]]; then
   echo "[WARN] Jetson Multimedia API / CUDA toolchain not detected; skipping native liborin_hw_accel.so build."
   exit 0
 fi
@@ -33,15 +33,17 @@ echo "[HW-ACCEL] Compiling Jetson Orin sm_87 CUDA multi-crop/resize/norm kernels
   -c "$NATIVE_DIR/orin_cuda_kernels.cu" \
   -o "$BUILD_TMP/orin_cuda_kernels.o"
 
-echo "[HW-ACCEL] Linking $OUT_SO ..."
+echo "[HW-ACCEL] Linking $OUT_SO (with DT_RPATH & -Wl,-z,defs strict symbol check)..."
 "$CXX" -shared -O3 \
   "$BUILD_TMP/orin_nvjpg_vic.o" \
   "$BUILD_TMP/orin_cuda_kernels.o" \
   -L"$NVIDIA_LIB" \
   -L"$CUDA_LIB" \
+  -Wl,--disable-new-dtags \
+  -Wl,-z,defs \
   -Wl,-rpath,"$NVIDIA_LIB" \
   -Wl,-rpath,"$CUDA_LIB" \
-  -lnvjpeg -lnvbufsurface -lnvbufsurftransform -lcudart -lpthread \
+  -lnvbufsurface -lnvbufsurftransform -lcudart -ldl -lpthread \
   -o "$OUT_SO.tmp"
 
 mv -f "$OUT_SO.tmp" "$OUT_SO"

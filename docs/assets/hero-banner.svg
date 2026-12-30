@@ -1,122 +1,104 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 420" width="1280" height="420" role="img" aria-label="NAS Photo Studio Hero Banner">
-  <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="50%" stop-color="#111936"/>
-      <stop offset="100%" stop-color="#0f172a"/>
-    </linearGradient>
-    <radialGradient id="glow1" cx="18%" cy="28%" r="48%">
-      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glow2" cx="85%" cy="22%" r="45%">
-      <stop offset="0%" stop-color="#a855f7" stop-opacity="0.26"/>
-      <stop offset="100%" stop-color="#a855f7" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glow3" cx="72%" cy="88%" r="42%">
-      <stop offset="0%" stop-color="#10b981" stop-opacity="0.22"/>
-      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
-    </radialGradient>
-    <linearGradient id="titleGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#f8fafc"/>
-      <stop offset="55%" stop-color="#e0f2fe"/>
-      <stop offset="100%" stop-color="#c4b5fd"/>
-    </linearGradient>
-    <linearGradient id="cardBorder" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.06"/>
-    </linearGradient>
-    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
-      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#94a3b8" stroke-opacity="0.07" stroke-width="1"/>
-    </pattern>
-    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="14" stdDeviation="20" flood-color="#020617" flood-opacity="0.55"/>
-    </filter>
-    <clipPath id="outerClip">
-      <rect width="1280" height="420" rx="28"/>
-    </clipPath>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="388" viewBox="0 0 1200 388" role="img" aria-labelledby="title desc">
+  <title id="title">NAS Photo Studio — 面向本地 NAS 相册的多标签分类与语义检索工作台</title>
+  <desc id="desc">专为 NVIDIA Jetson Orin 16GB 设计的全本地相册分类与语义检索系统：原图只读挂载、单 CUDA 上下文多模型推理、三道人脸防误判门禁与多用户物理级隔离。</desc>
 
-  <g clip-path="url(#outerClip)">
-    <!-- Background -->
-    <rect width="1280" height="420" fill="url(#bg)"/>
-    <rect width="1280" height="420" fill="url(#grid)"/>
-    <rect width="1280" height="420" fill="url(#glow1)"/>
-    <rect width="1280" height="420" fill="url(#glow2)"/>
-    <rect width="1280" height="420" fill="url(#glow3)"/>
+  <!-- Crisp Editorial Alabaster Canvas (readable on both GitHub Light & Dark themes) -->
+  <rect x="1" y="1" width="1198" height="386" rx="24" fill="#F6F5F1" stroke="#DCDAD2" stroke-width="2"/>
+  <path d="M56 76H612M56 276H612" stroke="#E4E2DA" stroke-width="1"/>
 
-    <!-- Subtle decorative rings on the right -->
-    <g transform="translate(1070, 210)" opacity="0.9">
-      <circle r="150" fill="none" stroke="#38bdf8" stroke-opacity="0.14" stroke-width="1.5" stroke-dasharray="6 8"/>
-      <circle r="112" fill="none" stroke="#a855f7" stroke-opacity="0.2" stroke-width="1.5"/>
-      <circle r="76" fill="#0f172a" fill-opacity="0.55" stroke="url(#cardBorder)" stroke-width="1.5"/>
+  <!-- Left: Project Identity, Plain-Language Value & Measured Orin Baseline -->
+  <g id="title-block" transform="translate(56 44)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <text x="0" y="14" fill="#24527A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.8">LOCAL NAS PHOTO STUDIO · JETSON ORIN 16GB</text>
 
-      <!-- Mini Floating Metric Cards -->
-      <g transform="translate(-140, -108)" filter="url(#softShadow)">
-        <rect width="166" height="58" rx="14" fill="#1e293b" fill-opacity="0.88" stroke="url(#cardBorder)" stroke-width="1"/>
-        <text x="16" y="24" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94a3b8" font-weight="600">硬件预处理流水线</text>
-        <text x="16" y="44" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="15" fill="#38bdf8" font-weight="700">NVJPG · VIC · CUDA</text>
-      </g>
+    <text x="0" y="102" fill="#15171A" font-size="56" font-weight="780" letter-spacing="-1.8">NAS Photo Studio</text>
+    <rect x="2" y="118" width="52" height="4" rx="2" fill="#24527A"/>
 
-      <g transform="translate(-26, 52)" filter="url(#softShadow)">
-        <rect width="174" height="58" rx="14" fill="#1e293b" fill-opacity="0.88" stroke="url(#cardBorder)" stroke-width="1"/>
-        <text x="16" y="24" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94a3b8" font-weight="600">视觉语义推理引擎</text>
-        <text x="16" y="44" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="15" fill="#c084fc" font-weight="700">SigLIP 2 · TRT FP16</text>
-      </g>
+    <text x="0" y="164" fill="#1D2024" font-size="23" font-weight="650">本地海量相册多标签分类与自然语言语义搜图</text>
+    <text x="0" y="198" fill="#575C64" font-size="19" font-weight="450">原图只读挂载 · 单 CUDA 上下文推理 · 多用户物理级数据隔离</text>
 
-      <g transform="translate(-156, 4)" filter="url(#softShadow)">
-        <rect width="124" height="54" rx="14" fill="#1e293b" fill-opacity="0.88" stroke="url(#cardBorder)" stroke-width="1"/>
-        <text x="14" y="22" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" fill="#94a3b8" font-weight="600">数据隐私边界</text>
-        <text x="14" y="42" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" fill="#34d399" font-weight="700">100% 本地隔离</text>
-      </g>
+    <!-- Measured Hardware & Privacy Proof Strip (zero rainbow pills) -->
+    <g id="measured-metrics" transform="translate(0 256)">
+      <text x="0" y="16" fill="#15171A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="750">9.1 张/s</text>
+      <text x="0" y="42" fill="#575C64" font-size="18" font-weight="500">SO400M FP16 吞吐</text>
 
-      <!-- Center badge icon -->
-      <circle r="30" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.5"/>
-      <text x="0" y="7" text-anchor="middle" font-family="ui-sans-serif, -apple-system, sans-serif" font-size="18" font-weight="800" fill="#f8fafc">10</text>
-      <text x="0" y="22" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="9" font-weight="600" fill="#94a3b8">多标签</text>
+      <path d="M182 -2V48" stroke="#DCDAD2" stroke-width="1.2"/>
+
+      <text x="204" y="16" fill="#15171A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="750">2.03 GiB</text>
+      <text x="204" y="42" fill="#575C64" font-size="18" font-weight="500">进程峰值内存 RSS</text>
+
+      <path d="M390 -2V48" stroke="#DCDAD2" stroke-width="1.2"/>
+
+      <text x="412" y="16" fill="#24527A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="24" font-weight="750">100% 离线</text>
+      <text x="412" y="42" fill="#575C64" font-size="18" font-weight="500">:ro 只读 · 零外传</text>
     </g>
-
-    <!-- App Icon (Apple-inspired pinwheel style matching web/assets/app-icon.png) -->
-    <g transform="translate(76, 86)" filter="url(#softShadow)">
-      <rect width="92" height="92" rx="22" fill="#f8fafc"/>
-      <rect width="92" height="92" rx="22" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
-      <g transform="translate(46, 46)" opacity="0.9">
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#f59e0b"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#facc15" transform="rotate(45)"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#22c55e" transform="rotate(90)"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#06b6d4" transform="rotate(135)"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#2563eb" transform="rotate(180)"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#6366f1" transform="rotate(225)"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#a855f7" transform="rotate(270)"/>
-        <rect x="-8" y="-33" width="16" height="28" rx="8" fill="#f43f5e" transform="rotate(315)"/>
-        <circle r="7" fill="#f8fafc"/>
-      </g>
-    </g>
-
-    <!-- Title & Subtitle -->
-    <text x="190" y="128" font-family="ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="46" font-weight="800" fill="url(#titleGrad)" letter-spacing="-0.8">NAS Photo Studio</text>
-    <text x="192" y="162" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="600" fill="#93c5fd" letter-spacing="0.4">AI-Powered Local Photo Categorization &amp; Semantic Search</text>
-
-    <!-- Value Prop -->
-    <text x="76" y="232" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="22" font-weight="600" fill="#e2e8f0">面向 NAS 海量相册的极速、全本地、隐私优先智能分类工作台</text>
-    <text x="76" y="264" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15" fill="#94a3b8">原生适配 NVIDIA Jetson Orin 16GB 统一内存 · 零云端上传 · 原图只读保护 · 多用户物理级隔离</text>
-
-    <!-- 3 Feature Pills -->
-    <g transform="translate(76, 304)">
-      <rect width="194" height="44" rx="22" fill="#0ea5e9" fill-opacity="0.16" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.2"/>
-      <text x="97" y="27" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#7dd3fc">⚡ 极速扫描 · 硬件加速</text>
-    </g>
-    <g transform="translate(284, 304)">
-      <rect width="194" height="44" rx="22" fill="#a855f7" fill-opacity="0.16" stroke="#c084fc" stroke-opacity="0.45" stroke-width="1.2"/>
-      <text x="97" y="27" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#d8b4fe">🧠 本地模型 · 解耦热换</text>
-    </g>
-    <g transform="translate(492, 304)">
-      <rect width="194" height="44" rx="22" fill="#10b981" fill-opacity="0.16" stroke="#34d399" stroke-opacity="0.45" stroke-width="1.2"/>
-      <text x="97" y="27" text-anchor="middle" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#6ee7b7">🔒 强隐私 · 物理隔离</text>
-    </g>
-
-    <!-- Bottom Tech Strip -->
-    <text x="76" y="384" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" fill="#64748b">FastAPI  ·  TensorRT 10.3 FP16  ·  SigLIP 2  ·  SCRFD-10G  ·  SFace  ·  PP-OCRv4  ·  LanceDB  ·  SQLite WAL</text>
   </g>
-  <rect x="1" y="1" width="1278" height="418" rx="27" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.5"/>
+
+  <!-- Right: Project-Native Specimen — Semantic Query, Viewfinder Gate & Isolated Evidence -->
+  <g id="project-proof" transform="translate(646 34)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <!-- Specimen Window Frame -->
+    <rect x="0" y="0" width="502" height="320" rx="18" fill="#FFFFFF" stroke="#D8D6CE" stroke-width="1.5"/>
+    <rect x="1" y="1" width="500" height="46" rx="17" fill="#F2F1EC"/>
+    <rect x="1" y="30" width="500" height="17" fill="#F2F1EC"/>
+    <path d="M0 47H502" stroke="#E2E0D8" stroke-width="1"/>
+
+    <!-- Minimal Window Dots & Query Specimen Bar -->
+    <circle cx="22" cy="24" r="4.5" fill="#C8C6BE"/>
+    <circle cx="37" cy="24" r="4.5" fill="#C8C6BE"/>
+    <circle cx="52" cy="24" r="4.5" fill="#C8C6BE"/>
+
+    <rect x="74" y="10" width="308" height="28" rx="7" fill="#FFFFFF" stroke="#DCDAD2" stroke-width="1"/>
+    <text x="88" y="29" fill="#1D2024" font-size="15" font-weight="600">语义检索：雪山湖泊边的双人旅行合照</text>
+
+    <rect x="394" y="10" width="92" height="28" rx="7" fill="#16181D"/>
+    <text x="440" y="29" text-anchor="middle" fill="#F6F5F1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">NAS :ro</text>
+
+    <!-- Upper Specimen Row: Monochrome Photo Viewfinder + Active Multi-Label Output -->
+    <g transform="translate(20 64)">
+      <!-- Monochrome Photo Specimen with Viewfinder Crop Marks Motif -->
+      <rect x="0" y="0" width="166" height="126" rx="10" fill="#EFECE6" stroke="#DCDAD2" stroke-width="1"/>
+      <!-- Geometric mountain & lake silhouette (monochrome stone grays) -->
+      <path d="M12 98L56 50L88 80L116 56L154 98Z" fill="#D5D2CA"/>
+      <path d="M12 104H154" stroke="#BFC2C7" stroke-width="1.5"/>
+      <!-- Two detected foreground face boxes (project motif: 3-gate face verification) -->
+      <rect x="52" y="32" width="24" height="26" rx="3" fill="none" stroke="#24527A" stroke-width="1.8"/>
+      <rect x="88" y="36" width="24" height="26" rx="3" fill="none" stroke="#24527A" stroke-width="1.8"/>
+      <!-- Viewfinder corner ticks -->
+      <path d="M10 22V10H22M144 10H156V22M10 104V116H22M144 116H156V104" fill="none" stroke="#16181D" stroke-width="1.8" stroke-linecap="round"/>
+      <rect x="44" y="92" width="78" height="20" rx="4" fill="#16181D"/>
+      <text x="83" y="106" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700">LIVE · RAW</text>
+
+      <!-- Multi-Label Fusion Output -->
+      <g transform="translate(186 2)">
+        <text x="0" y="16" fill="#7A8089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">MULTI-LABEL FUSION · 融合判定</text>
+
+        <g transform="translate(0 30)">
+          <rect x="0" y="0" width="134" height="32" rx="7" fill="#16181D"/>
+          <text x="67" y="21" text-anchor="middle" fill="#FFFFFF" font-size="17" font-weight="650">旅游照片 0.94</text>
+
+          <rect x="142" y="0" width="132" height="32" rx="7" fill="#EBF1F6" stroke="#B9C9D8" stroke-width="1"/>
+          <text x="208" y="21" text-anchor="middle" fill="#24527A" font-size="17" font-weight="650">合照 · 2 人</text>
+        </g>
+
+        <g transform="translate(0 72)">
+          <rect x="0" y="0" width="108" height="32" rx="7" fill="#F4F3EF" stroke="#D8D6CE" stroke-width="1"/>
+          <text x="54" y="21" text-anchor="middle" fill="#1D2024" font-size="17" font-weight="600">风景 0.91</text>
+
+          <rect x="116" y="0" width="158" height="32" rx="7" fill="#F4F3EF" stroke="#D8D6CE" stroke-width="1"/>
+          <text x="195" y="21" text-anchor="middle" fill="#575C64" font-size="16" font-weight="600">纠偏锁定 · 免覆盖</text>
+        </g>
+      </g>
+    </g>
+
+    <!-- Lower Specimen Row: 3-Layer Verification & Isolation Ledger -->
+    <g transform="translate(20 206)">
+      <rect x="0" y="0" width="462" height="94" rx="10" fill="#F8F7F4" stroke="#E2E0D8" stroke-width="1"/>
+      <text x="16" y="29" fill="#575C64" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700">GATE 1–2</text>
+      <text x="106" y="29" fill="#1D2024" font-size="16" font-weight="600">SCRFD 5 点拓扑 + SigLIP 负向对比度通过</text>
+
+      <path d="M16 46H446" stroke="#E7E5DD" stroke-width="1"/>
+
+      <text x="16" y="73" fill="#24527A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="700">ISOLATION</text>
+      <text x="106" y="73" fill="#1D2024" font-size="16" font-weight="600">users/&lt;uid&gt;/ 独立库 · 离线逆地理归档</text>
+    </g>
+  </g>
 </svg>

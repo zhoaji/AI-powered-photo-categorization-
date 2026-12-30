@@ -437,7 +437,7 @@ class NASScanner:
                     return ("unchanged", live_cnt, "", None, None)
 
                 prev_pid = str(existing_file["photo_id"]) if existing_file else ""
-                was_unscanned = is_unscanned_photo_id(prev_pid)
+                was_unscanned = is_unscanned_photo_id(prev_pid) or prev_pid.startswith("err_")
 
                 if (
                     existing_file

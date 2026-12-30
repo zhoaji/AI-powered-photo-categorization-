@@ -32,8 +32,14 @@ class VectorStore:
         self.db = lancedb.connect(str(self.lancedb_dir))
         self._lock = threading.RLock()
         self._mem_cache: dict[str, dict[str, np.ndarray]] = {}
+        self._durable_ids: dict[str, set[str]] = {}
         self._pending_upserts: dict[str, dict[str, np.ndarray]] = {}
         self._batch_depth = 0
+
+    @property
+    def is_batching(self) -> bool:
+        with self._lock:
+            return self._batch_depth > 0
 
     def _table_names(self) -> set[str]:
         if hasattr(self.db, "list_tables"):
@@ -54,14 +60,21 @@ class VectorStore:
                 for r in tbl.to_arrow().to_pylist():
                     loaded[str(r["photo_id"])] = np.asarray(r["vector"], dtype=np.float32)
             self._mem_cache[model_id] = loaded
+            self._durable_ids[model_id] = set(loaded.keys())
             return loaded
+
+    def get_durable_ids(self, model_id: str) -> set[str]:
+        """Return photo_ids whose vectors are durably committed to LanceDB on disk."""
+        with self._lock:
+            self._ensure_model_cache(model_id)
+            return set(self._durable_ids.get(model_id, set()))
 
     def _flush_model_locked(self, model_id: str) -> None:
         pending = self._pending_upserts.get(model_id)
         if not pending:
             return
+        cache = self._ensure_model_cache(model_id)
         items = list(pending.items())
-        pending.clear()
 
         table_name = _sanitize_table_name(model_id)
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
@@ -76,22 +89,27 @@ class VectorStore:
         ]
 
         existing_tables = self._table_names()
+        durable = self._durable_ids.setdefault(model_id, set())
         if table_name not in existing_tables:
             self.db.create_table(table_name, data=records)
+            for pid, vec in items:
+                durable.add(pid)
+                cache[pid] = np.asarray(vec, dtype=np.float32)
+                pending.pop(pid, None)
             return
 
         tbl = self.db.open_table(table_name)
-        # Only run tbl.delete for photo_ids that already existed on disk before this batch
-        cache = self._mem_cache.get(model_id)
-        pids = [pid for pid, _ in items]
-        for start in range(0, len(pids), 200):
-            chunk_pids = pids[start : start + 200]
+        # Only delete photo_ids that already exist on disk to avoid unnecessary delete scans on brand-new photos
+        existing_on_disk = [pid for pid, _ in items if pid in durable]
+        for start in range(0, len(existing_on_disk), 200):
+            chunk_pids = existing_on_disk[start : start + 200]
             escaped = ", ".join(f"'{p}'" for p in chunk_pids)
             tbl.delete(f"photo_id IN ({escaped})")
         tbl.add(records)
-        if cache is not None:
-            for pid, vec in items:
-                cache[pid] = np.asarray(vec, dtype=np.float32)
+        for pid, vec in items:
+            durable.add(pid)
+            cache[pid] = np.asarray(vec, dtype=np.float32)
+            pending.pop(pid, None)
 
     def flush(self) -> None:
         """Flush all coalesced embedding writes to LanceDB in one clean batch per model_id."""
@@ -126,7 +144,7 @@ class VectorStore:
                 cache[pid] = arr
                 pend[pid] = arr
 
-            if self._batch_depth == 0 or len(pend) >= 64:
+            if self._batch_depth == 0 or len(pend) >= 16:
                 self._flush_model_locked(model_id)
 
     def get_embedding(self, model_id: str, photo_id: str) -> np.ndarray | None:

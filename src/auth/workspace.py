@@ -296,3 +296,27 @@ class UserWorkspaceManager:
         for uid, ws in items:
             out[uid] = ws.pipeline.refuse_all()
         return out
+
+    def request_shutdown_all(self) -> None:
+        """Signal all loaded user pipelines & SSE streams to stop immediately on SIGTERM/SIGINT."""
+        with self._lock:
+            items = list(self._workspaces.values())
+        for ws in items:
+            try:
+                ws.pipeline.request_shutdown()
+            except Exception:
+                pass
+
+    def close_all(self) -> None:
+        """Flush LanceDB vectors and checkpoint/close all per-user SQLite WAL databases."""
+        with self._lock:
+            items = list(self._workspaces.values())
+        for ws in items:
+            try:
+                ws.vectors.flush()
+            except Exception:
+                pass
+            try:
+                ws.db.close()
+            except Exception:
+                pass

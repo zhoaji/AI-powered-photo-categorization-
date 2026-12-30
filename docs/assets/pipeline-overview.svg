@@ -1,79 +1,105 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 210" width="1280" height="210" role="img" aria-label="端到端处理流水线概览">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="436" viewBox="0 0 1200 436" role="img" aria-labelledby="title desc">
+  <title id="title">端到端全本地处理流水线概览（01 只读发现至 06 智能相册工作台）</title>
+  <desc id="desc">双行六阶段工程架构流程图：01 只读发现与去重、02 硬件加速预处理、03 单上下文多模型推理、04 三道门禁与跨类融合、05 多用户物理隔离存储、06 智能相册工作台。</desc>
+
   <defs>
-    <linearGradient id="pBg" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#0b1020"/>
-      <stop offset="100%" stop-color="#111827"/>
-    </linearGradient>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#64748b"/>
+    <marker id="flowArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M0 1.5L8.5 5L0 8.5Z" fill="#24527A"/>
     </marker>
   </defs>
 
-  <rect width="1280" height="210" rx="20" fill="url(#pBg)" stroke="#334155" stroke-width="1.2"/>
-  <text x="30" y="34" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="14" font-weight="700" fill="#94a3b8" letter-spacing="0.5">END-TO-END LOCAL PIPELINE · 端到端全本地处理流水线</text>
+  <!-- Crisp Alabaster Technical Blueprint Canvas -->
+  <rect x="1" y="1" width="1198" height="434" rx="22" fill="#F6F5F1" stroke="#DCDAD2" stroke-width="2"/>
 
-  <!-- Step 1 -->
-  <g transform="translate(26, 56)">
-    <rect width="180" height="124" rx="14" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.45"/>
-    <text x="16" y="28" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#38bdf8">STEP 01</text>
-    <text x="16" y="54" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#f8fafc">只读发现与去重</text>
-    <text x="16" y="78" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">NAS (:ro) / 网页上传</text>
-    <text x="16" y="96" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">过滤 @eaDir · Live 配对</text>
-    <text x="16" y="114" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#7dd3fc">BLAKE3 哈希 + 掉线熔断</text>
+  <!-- Blueprint Header -->
+  <g transform="translate(40 34)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <text x="0" y="12" fill="#24527A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700" letter-spacing="1.6">END-TO-END LOCAL PIPELINE · 端到端全本地处理流水线</text>
+    <text x="1120" y="12" text-anchor="end" fill="#7A8089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">PASS 1 DISCOVERY → PASS 2 TRT INFERENCE → ISOLATED STORE</text>
+    <path d="M0 28H1120" stroke="#DCDAD2" stroke-width="1.2"/>
   </g>
-  <line x1="206" y1="118" x2="230" y2="118" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- Step 2 -->
-  <g transform="translate(234, 56)">
-    <rect width="180" height="124" rx="14" fill="#1e293b" stroke="#22d3ee" stroke-opacity="0.45"/>
-    <text x="16" y="28" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#22d3ee">STEP 02</text>
-    <text x="16" y="54" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#f8fafc">硬件加速预处理</text>
-    <text x="16" y="78" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">双核 NVJPG / RAW 提图</text>
-    <text x="16" y="96" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">VIC 缩放旋转 · 1280px</text>
-    <text x="16" y="114" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#67e8f9">长图双切片 · 保留 3 核</text>
+  <!-- ==================== ROW 1: STAGES 01 → 02 → 03 ==================== -->
+  <!-- Stage 01 -->
+  <g id="stage-01" transform="translate(40 84)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="344" height="138" rx="14" fill="#FFFFFF" stroke="#D8D6CE" stroke-width="1.5"/>
+    <rect x="18" y="18" width="78" height="26" rx="5" fill="#16181D"/>
+    <text x="57" y="36" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="750">STEP 01</text>
+    <text x="108" y="37" fill="#7A8089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600">SCANNER (:ro)</text>
+
+    <text x="18" y="74" fill="#15171A" font-size="22" font-weight="750">只读发现与内容去重</text>
+    <text x="18" y="102" fill="#4B5058" font-size="18" font-weight="500">跳过非图零 stat() · 实况配对</text>
+    <text x="18" y="125" fill="#575C64" font-size="17" font-weight="500">BLAKE3 哈希去重 + 掉线熔断</text>
   </g>
-  <line x1="414" y1="118" x2="438" y2="118" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- Step 3 -->
-  <g transform="translate(442, 56)">
-    <rect width="188" height="124" rx="14" fill="#1e293b" stroke="#a855f7" stroke-opacity="0.45"/>
-    <text x="16" y="28" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#c084fc">STEP 03</text>
-    <text x="16" y="54" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#f8fafc">单 Context 推理</text>
-    <text x="16" y="78" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">SigLIP 2 (TRT FP16)</text>
-    <text x="16" y="96" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">SCRFD-10G · SFace</text>
-    <text x="16" y="114" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#d8b4fe">PP-OCRv4 · 共享 CUDA</text>
+  <line x1="384" y1="153" x2="420" y2="153" stroke="#24527A" stroke-width="2" marker-end="url(#flowArrow)"/>
+
+  <!-- Stage 02 -->
+  <g id="stage-02" transform="translate(428 84)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="344" height="138" rx="14" fill="#FFFFFF" stroke="#D8D6CE" stroke-width="1.5"/>
+    <rect x="18" y="18" width="78" height="26" rx="5" fill="#16181D"/>
+    <text x="57" y="36" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="750">STEP 02</text>
+    <text x="108" y="37" fill="#7A8089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600">NVJPG · VIC · CUDA</text>
+
+    <text x="18" y="74" fill="#15171A" font-size="22" font-weight="750">硬件加速预处理</text>
+    <text x="18" y="102" fill="#4B5058" font-size="18" font-weight="500">双核硬件解码与 RAW 内嵌提图</text>
+    <text x="18" y="125" fill="#575C64" font-size="17" font-weight="500">1280px 保真工作图 · 保留 3 核</text>
   </g>
-  <line x1="630" y1="118" x2="654" y2="118" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- Step 4 -->
-  <g transform="translate(658, 56)">
-    <rect width="188" height="124" rx="14" fill="#1e293b" stroke="#f59e0b" stroke-opacity="0.45"/>
-    <text x="16" y="28" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#fbbf24">STEP 04</text>
-    <text x="16" y="54" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#f8fafc">门禁与融合引擎</text>
-    <text x="16" y="78" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">三道人脸防误判门禁</text>
-    <text x="16" y="96" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">跨类抑制 · 行程继承</text>
-    <text x="16" y="114" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#fcd34d">可选 VLM 灰区复核</text>
+  <line x1="772" y1="153" x2="808" y2="153" stroke="#24527A" stroke-width="2" marker-end="url(#flowArrow)"/>
+
+  <!-- Stage 03 -->
+  <g id="stage-03" transform="translate(816 84)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="344" height="138" rx="14" fill="#FFFFFF" stroke="#24527A" stroke-width="1.6"/>
+    <rect x="18" y="18" width="78" height="26" rx="5" fill="#24527A"/>
+    <text x="57" y="36" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="750">STEP 03</text>
+    <text x="108" y="37" fill="#24527A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">TRT 10.3 FP16</text>
+
+    <text x="18" y="74" fill="#15171A" font-size="22" font-weight="750">单上下文多模型推理</text>
+    <text x="18" y="102" fill="#4B5058" font-size="18" font-weight="500">SigLIP 2 + SCRFD-10G + SFace</text>
+    <text x="18" y="125" fill="#575C64" font-size="17" font-weight="500">PP-OCRv4 · 卸载文本塔省显存</text>
   </g>
-  <line x1="846" y1="118" x2="870" y2="118" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- Step 5 -->
-  <g transform="translate(874, 56)">
-    <rect width="182" height="124" rx="14" fill="#1e293b" stroke="#10b981" stroke-opacity="0.45"/>
-    <text x="16" y="28" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#34d399">STEP 05</text>
-    <text x="16" y="54" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#f8fafc">隔离持久化存储</text>
-    <text x="16" y="78" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">SQLite WAL (按用户)</text>
-    <text x="16" y="96" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">LanceDB (按模型隔离)</text>
-    <text x="16" y="114" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#6ee7b7">离线地名 · 纠偏锁定</text>
+  <!-- Orthogonal Row Transition Connector (Stage 03 → Stage 04) -->
+  <path d="M988 222V244H212V260" fill="none" stroke="#24527A" stroke-width="1.8" stroke-dasharray="5 5" marker-end="url(#flowArrow)"/>
+
+  <!-- ==================== ROW 2: STAGES 04 → 05 → 06 ==================== -->
+  <!-- Stage 04 -->
+  <g id="stage-04" transform="translate(40 268)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="344" height="138" rx="14" fill="#FFFFFF" stroke="#D8D6CE" stroke-width="1.5"/>
+    <rect x="18" y="18" width="78" height="26" rx="5" fill="#16181D"/>
+    <text x="57" y="36" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="750">STEP 04</text>
+    <text x="108" y="37" fill="#7A8089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600">3-GATE FUSION</text>
+
+    <text x="18" y="74" fill="#15171A" font-size="22" font-weight="750">三道门禁与融合引擎</text>
+    <text x="18" y="102" fill="#4B5058" font-size="18" font-weight="500">人脸对比度竞争 · 跨类抑制矩阵</text>
+    <text x="18" y="125" fill="#575C64" font-size="17" font-weight="500">多常驻地行程 · 按需 VLM 复核</text>
   </g>
-  <line x1="1056" y1="118" x2="1080" y2="118" stroke="#64748b" stroke-width="2" marker-end="url(#arrow)"/>
 
-  <!-- Step 6 -->
-  <g transform="translate(1084, 56)">
-    <rect width="170" height="124" rx="14" fill="#1e293b" stroke="#f43f5e" stroke-opacity="0.45"/>
-    <text x="16" y="28" font-family="ui-monospace, monospace" font-size="11" font-weight="700" fill="#fb7185">STEP 06</text>
-    <text x="16" y="54" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="16" font-weight="700" fill="#f8fafc">智能相册工作台</text>
-    <text x="16" y="78" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">10 类标签 · 语义搜图</text>
-    <text x="16" y="96" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#94a3b8">地图足迹 · 人物相册</text>
-    <text x="16" y="114" font-family="ui-sans-serif, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" fill="#fda4af">重复清理 · SSE 进度</text>
+  <line x1="384" y1="337" x2="420" y2="337" stroke="#24527A" stroke-width="2" marker-end="url(#flowArrow)"/>
+
+  <!-- Stage 05 -->
+  <g id="stage-05" transform="translate(428 268)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="344" height="138" rx="14" fill="#FFFFFF" stroke="#D8D6CE" stroke-width="1.5"/>
+    <rect x="18" y="18" width="78" height="26" rx="5" fill="#16181D"/>
+    <text x="57" y="36" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="750">STEP 05</text>
+    <text x="108" y="37" fill="#7A8089" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="600">ISOLATED DB</text>
+
+    <text x="18" y="74" fill="#15171A" font-size="22" font-weight="750">物理隔离持久化存储</text>
+    <text x="18" y="102" fill="#4B5058" font-size="18" font-weight="500">每用户独立 SQLite + LanceDB</text>
+    <text x="18" y="125" fill="#575C64" font-size="17" font-weight="500">离线逆地理归档 · 人工纠偏锁定</text>
+  </g>
+
+  <line x1="772" y1="337" x2="808" y2="337" stroke="#24527A" stroke-width="2" marker-end="url(#flowArrow)"/>
+
+  <!-- Stage 06 -->
+  <g id="stage-06" transform="translate(816 268)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+    <rect x="0" y="0" width="344" height="138" rx="14" fill="#EBF1F6" stroke="#B9C9D8" stroke-width="1.5"/>
+    <rect x="18" y="18" width="78" height="26" rx="5" fill="#24527A"/>
+    <text x="57" y="36" text-anchor="middle" fill="#FFFFFF" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="750">STEP 06</text>
+    <text x="108" y="37" fill="#24527A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">PHOTO STUDIO</text>
+
+    <text x="18" y="74" fill="#15171A" font-size="22" font-weight="750">智能相册 Web 工作台</text>
+    <text x="18" y="102" fill="#23384D" font-size="18" font-weight="550">10 类多标签筛选 · 自然语言搜图</text>
+    <text x="18" y="125" fill="#3B536B" font-size="17" font-weight="550">地图足迹 · 人物相册 · 查重清理</text>
   </g>
 </svg>

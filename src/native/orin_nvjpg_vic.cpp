@@ -7,6 +7,7 @@
  */
 
 #include <arm_neon.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <setjmp.h>
@@ -33,6 +34,64 @@
 namespace {
 
 constexpr int kNumHwSlots = 2;  // Orin has 2 dedicated NVJPG hardware engines
+
+/*
+ * Explicit dlopen(RTLD_LOCAL) symbol binding for Tegra's hardware /usr/lib/aarch64-linux-gnu/nvidia/libnvjpeg.so.
+ * Prevents two severe dynamic-linker bugs:
+ * 1) LD_LIBRARY_PATH=/usr/local/cuda/lib64 hijacking NEEDED:libnvjpeg.so with CUDA's nvJPEG library
+ *    (which lacks jpeg_read_raw_data and causes `undefined symbol: jpeg_read_raw_data`).
+ * 2) Global symbol collision with standard CPU libjpeg-turbo (libjpeg.so.8) loaded by Pillow / OpenCV,
+ *    whose jpeg_decompress_struct size differs from TEGRA_ACCELERATE's struct size.
+ */
+struct TegraNvJpegSymbols {
+    void* handle = nullptr;
+    decltype(&jpeg_std_error) fn_std_error = nullptr;
+    decltype(&jpeg_CreateDecompress) fn_CreateDecompress = nullptr;
+    decltype(&jpeg_destroy_decompress) fn_destroy_decompress = nullptr;
+    decltype(&jpeg_abort_decompress) fn_abort_decompress = nullptr;
+    decltype(&jpeg_mem_src) fn_mem_src = nullptr;
+    decltype(&jpeg_read_header) fn_read_header = nullptr;
+    decltype(&jpeg_start_decompress) fn_start_decompress = nullptr;
+    decltype(&jpeg_read_raw_data) fn_read_raw_data = nullptr;
+    decltype(&jpeg_finish_decompress) fn_finish_decompress = nullptr;
+    bool ready = false;
+
+    bool load_once() {
+        if (ready) return true;
+        if (handle != nullptr) return false;
+
+        const char* kCandidates[] = {
+            "/usr/lib/aarch64-linux-gnu/nvidia/libnvjpeg.so",
+            "/usr/lib/aarch64-linux-gnu/tegra/libnvjpeg.so",
+        };
+        for (const char* path : kCandidates) {
+            if (access(path, R_OK) == 0) {
+                handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+                if (handle != nullptr) break;
+            }
+        }
+        if (handle == nullptr) {
+            return false;
+        }
+
+        fn_std_error = reinterpret_cast<decltype(&jpeg_std_error)>(dlsym(handle, "jpeg_std_error"));
+        fn_CreateDecompress = reinterpret_cast<decltype(&jpeg_CreateDecompress)>(dlsym(handle, "jpeg_CreateDecompress"));
+        fn_destroy_decompress = reinterpret_cast<decltype(&jpeg_destroy_decompress)>(dlsym(handle, "jpeg_destroy_decompress"));
+        fn_abort_decompress = reinterpret_cast<decltype(&jpeg_abort_decompress)>(dlsym(handle, "jpeg_abort_decompress"));
+        fn_mem_src = reinterpret_cast<decltype(&jpeg_mem_src)>(dlsym(handle, "jpeg_mem_src"));
+        fn_read_header = reinterpret_cast<decltype(&jpeg_read_header)>(dlsym(handle, "jpeg_read_header"));
+        fn_start_decompress = reinterpret_cast<decltype(&jpeg_start_decompress)>(dlsym(handle, "jpeg_start_decompress"));
+        fn_read_raw_data = reinterpret_cast<decltype(&jpeg_read_raw_data)>(dlsym(handle, "jpeg_read_raw_data"));
+        fn_finish_decompress = reinterpret_cast<decltype(&jpeg_finish_decompress)>(dlsym(handle, "jpeg_finish_decompress"));
+
+        ready = (fn_std_error && fn_CreateDecompress && fn_destroy_decompress &&
+                 fn_abort_decompress && fn_mem_src && fn_read_header &&
+                 fn_start_decompress && fn_read_raw_data && fn_finish_decompress);
+        return ready;
+    }
+};
+
+TegraNvJpegSymbols g_nvjpg_api;
 
 struct SafeJpegErrorMgr {
     struct jpeg_error_mgr pub;
@@ -118,13 +177,17 @@ struct HwDecoderSlot {
     MappedVicSurface thumb_surf;
 
     void reset_decompressor() {
+        if (!g_nvjpg_api.ready) {
+            cinfo_alive = false;
+            return;
+        }
         if (cinfo_alive) {
-            jpeg_destroy_decompress(&cinfo);
+            g_nvjpg_api.fn_destroy_decompress(&cinfo);
             cinfo_alive = false;
         }
         memset(&cinfo, 0, sizeof(cinfo));
         memset(&jerr, 0, sizeof(jerr));
-        cinfo.err = jpeg_std_error(&jerr.pub);
+        cinfo.err = g_nvjpg_api.fn_std_error(&jerr.pub);
         jerr.pub.error_exit = safe_jpeg_error_exit;
         jerr.pub.output_message = safe_jpeg_output_message;
         jerr.pub.emit_message = safe_jpeg_emit_message;
@@ -133,7 +196,7 @@ struct HwDecoderSlot {
             cinfo_alive = false;
             return;
         }
-        jpeg_create_decompress(&cinfo);
+        g_nvjpg_api.fn_CreateDecompress(&cinfo, JPEG_LIB_VERSION, sizeof(struct jpeg_decompress_struct));
         cinfo.mjpeg_decode = TRUE;
         cinfo_alive = true;
     }
@@ -156,8 +219,8 @@ struct HwDecoderSlot {
     void shutdown() {
         work_surf.destroy();
         thumb_surf.destroy();
-        if (cinfo_alive) {
-            jpeg_destroy_decompress(&cinfo);
+        if (cinfo_alive && g_nvjpg_api.ready) {
+            g_nvjpg_api.fn_destroy_decompress(&cinfo);
             cinfo_alive = false;
         }
     }
@@ -497,12 +560,12 @@ __attribute__((noinline)) int slot_decode_jpeg_to_fd(
     }
 
     slot.cinfo.out_color_space = JCS_YCbCr;
-    jpeg_mem_src(&slot.cinfo, const_cast<unsigned char*>(jpg_bytes), static_cast<unsigned long>(jpg_len));
+    g_nvjpg_api.fn_mem_src(&slot.cinfo, const_cast<unsigned char*>(jpg_bytes), static_cast<unsigned long>(jpg_len));
     slot.cinfo.out_color_space = JCS_YCbCr;
 
-    int hdr_rc = jpeg_read_header(&slot.cinfo, TRUE);
+    int hdr_rc = g_nvjpg_api.fn_read_header(&slot.cinfo, TRUE);
     if (hdr_rc != JPEG_HEADER_OK || slot.cinfo.progressive_mode || slot.cinfo.num_components != 3) {
-        jpeg_abort_decompress(&slot.cinfo);
+        g_nvjpg_api.fn_abort_decompress(&slot.cinfo);
         return -2;
     }
 
@@ -510,14 +573,14 @@ __attribute__((noinline)) int slot_decode_jpeg_to_fd(
     slot.cinfo.IsVendorbuf = TRUE;
     slot.cinfo.pVendor_buf = reinterpret_cast<unsigned char*>(vendor_surf);
 
-    jpeg_start_decompress(&slot.cinfo);
+    g_nvjpg_api.fn_start_decompress(&slot.cinfo);
     if (slot.cinfo.hw_error_status != 0) {
         slot.reset_decompressor();
         return -3;
     }
 
-    jpeg_read_raw_data(&slot.cinfo, nullptr, slot.cinfo.comp_info[0].v_samp_factor * DCTSIZE);
-    jpeg_finish_decompress(&slot.cinfo);
+    g_nvjpg_api.fn_read_raw_data(&slot.cinfo, nullptr, slot.cinfo.comp_info[0].v_samp_factor * DCTSIZE);
+    g_nvjpg_api.fn_finish_decompress(&slot.cinfo);
 
     if (slot.cinfo.fd <= 0) {
         slot.reset_decompressor();
@@ -533,8 +596,8 @@ bool ensure_pool_initialized() {
         return g_init_state == 1;
     }
 
-    // Verify required Tegra device nodes are accessible (fails gracefully in unprivileged sandboxes)
-    if (access("/dev/nvmap", R_OK | W_OK) != 0) {
+    // Verify required Tegra device nodes and Tegra libnvjpeg.so symbols are accessible
+    if (access("/dev/nvmap", R_OK | W_OK) != 0 || !g_nvjpg_api.load_once()) {
         g_init_state = -1;
         return false;
     }
